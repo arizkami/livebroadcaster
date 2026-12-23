@@ -4,19 +4,18 @@
 
 use std::sync::atomic::Ordering;
 
-use eframe::egui::{self, RichText};
-use sphere_ui::{self as sui, Icon};
+use rune::{col, icon, row, text, El, Tx};
+use rune_kit::{Badge, BadgeVariant, ButtonVariant, Divider, IconButtonVariant, Slider};
 
-use super::preview::ItemAction;
-use super::StudioApp;
-use crate::model::{Id, SourceKind, TextAlign};
-use crate::sources::media::MediaCommand;
-
-const LABEL_W: f32 = 92.0;
+use super::fields::{self, color, exts, hint, number, pair, path_field, prop, section, segmented, select, slider, switch, text_area, text_input, tool, warning, whole, Ui};
+use super::stage::ItemAction;
+use super::{icons, Studio};
+use crate::model::{BrowserSettings, Id, MonitorMode, SceneItem, SourceConfig, SourceKind, TextAlign, TextSettings};
+use crate::sources::media::{MediaCommand, MediaControl};
 
 /// Device lists, read when a capture source is inspected (Refresh re-reads them).
 #[derive(Default)]
-pub struct Devices {
+struct Devices {
     #[cfg(windows)]
     monitors: Vec<crate::sources::display::MonitorInfo>,
     #[cfg(windows)]
@@ -49,74 +48,34 @@ impl Devices {
     }
 }
 
+/// A browser source being edited: which, what it was, and what it will be. (A browser restarts
+/// on every change, so its edits wait for Apply.)
+struct BrowserDraft {
+    id: Id,
+    base: BrowserSettings,
+    draft: BrowserSettings,
+}
+
 #[derive(Default)]
 pub struct InspectorState {
     devices: Devices,
     /// The source `devices` was loaded for (None: reload).
-    pub devices_for: Option<Id>,
+    devices_for: Option<Id>,
+    /// Where the playback slider is being dragged to, in seconds.
     seek: Option<f32>,
+    browser: Option<BrowserDraft>,
 }
 
-fn pick_file(title: &str, filters: &[(&str, Vec<String>)]) -> Option<String> {
-    let mut d = rfd::FileDialog::new().set_title(title);
-    for (name, exts) in filters {
-        d = d.add_filter(*name, exts);
-    }
-    d.pick_file().map(|p| p.to_string_lossy().into_owned())
-}
-
-fn exts(list: &[&str]) -> Vec<String> {
-    list.iter().map(|s| s.to_string()).collect()
-}
-
-/// A file path shown as a field with a Browse button.
-fn path_field(ui: &mut egui::Ui, path: &mut String, title: &str, filters: &[(&str, Vec<String>)]) {
-    let p = sui::palette();
-    ui.horizontal(|ui| {
-        let shown = if path.is_empty() {
-            tr!("No file selected").to_string()
-        } else {
-            std::path::Path::new(path.as_str()).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or(path.clone())
-        };
-        let w = (ui.available_width() - 34.0).max(60.0);
-        let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, sui::size::COMFORTABLE), egui::Sense::hover());
-        ui.painter().rect_filled(rect, sui::radius::cr(sui::radius::CONTROL), p.surface_input);
-        ui.painter().rect_stroke(rect, sui::radius::cr(sui::radius::CONTROL), egui::Stroke::new(1.0f32, p.border_subtle), egui::StrokeKind::Inside);
-        let job = egui::text::LayoutJob {
-            wrap: egui::text::TextWrapping::truncate_at_width(w - 16.0),
-            ..egui::text::LayoutJob::simple_singleline(shown, sui::regular(sui::typography::UI_SM), if path.is_empty() { p.text_faint } else { p.text_primary })
-        };
-        let g = ui.painter().layout_job(job);
-        ui.painter().galley(egui::pos2(rect.left() + 8.0, rect.center().y - g.size().y / 2.0), g, p.text_primary);
-        if !path.is_empty() {
-            resp.on_hover_text(path.as_str());
-        }
-        if ui.add(sui::IconButton::new(Icon::FolderOpen).size(sui::size::COMFORTABLE).framed(true).tooltip(tr!("Browse…"))).clicked() {
-            if let Some(f) = pick_file(title, filters) {
-                *path = f;
+/// A setter for one kind of source: `set!(id, SourceKind::Image { path } => |v| *path = v)`.
+macro_rules! set {
+    ($id:expr, $pat:pat => |$v:ident| $body:expr) => {{
+        let id = $id;
+        move |s: &mut Studio, $v| {
+            if let Some($pat) = s.col.source_mut(id).map(|s| &mut s.kind) {
+                $body;
             }
         }
-    });
-}
-
-fn color_field(ui: &mut egui::Ui, c: &mut [u8; 4]) {
-    ui.horizontal(|ui| {
-        ui.color_edit_button_srgba_unmultiplied(c);
-        ui.label(RichText::new(format!("#{:02X}{:02X}{:02X}{}", c[0], c[1], c[2], if c[3] < 255 { format!("{:02X}", c[3]) } else { String::new() })).font(sui::mono(sui::typography::UI_XS)).color(sui::palette().text_muted));
-    });
-}
-
-fn device_combo(ui: &mut egui::Ui, id: &str, device: &mut Option<String>, list: &[(String, String)]) {
-    let cur = match device {
-        None => tr!("System default").to_string(),
-        Some(d) => list.iter().find(|(i, _)| i == d).map(|(_, n)| n.clone()).unwrap_or_else(|| tr!("Unavailable device").to_string()),
-    };
-    egui::ComboBox::from_id_salt(id).width(ui.available_width()).selected_text(cur).show_ui(ui, |ui| {
-        ui.selectable_value(device, None, tr!("System default"));
-        for (i, name) in list {
-            ui.selectable_value(device, Some(i.clone()), name);
-        }
-    });
+    }};
 }
 
 fn mmss(s: f32) -> String {
@@ -128,408 +87,479 @@ fn mmss(s: f32) -> String {
     }
 }
 
-impl StudioApp {
-    pub(crate) fn properties_tab(&mut self, ui: &mut egui::Ui) {
-        let p = sui::palette();
-        let Some(id) = self.inspect else {
-            sui::empty_state(ui, Icon::SlidersHorizontal, tr!("Nothing selected"), tr!("Select a layer, or the slider icon on an audio channel"));
-            return;
-        };
-        let Some(kind) = self.col.source(id).map(|s| s.kind.clone()) else { return };
-        if self.inspector.devices_for != Some(id) {
-            self.inspector.devices = Devices::load(&kind);
+impl Studio {
+    /// Show a source in Properties, with fresh device lists.
+    pub(super) fn inspect_source(&mut self, id: Id) {
+        self.inspect = Some(id);
+        self.inspector.devices_for = None;
+        self.inspector.seek = None;
+    }
+
+    /// Read the device lists the inspected source needs, once.
+    pub(super) fn poll_devices(&mut self) {
+        let Some(id) = self.inspect.filter(|id| self.inspector.devices_for != Some(*id)) else { return };
+        if let Some(src) = self.col.source(id) {
+            self.inspector.devices = Devices::load(&src.kind);
             self.inspector.devices_for = Some(id);
-            self.inspector.seek = None;
-        }
-        let rt = self.engine.runtime(id);
-        let item = self.selected_item.and_then(|i| self.col.scene(self.col.current_scene)?.items.iter().find(|it| it.id == i && it.source == id).cloned());
-        let mut restart = false;
-        let mut refresh = false;
-        egui::ScrollArea::vertical().id_salt("inspector").auto_shrink([false, false]).show(ui, |ui| {
-            let Some(src) = self.col.source_mut(id) else { return };
-            // Header: icon tile, editable name, type.
-            ui.horizontal(|ui| {
-                let (tile, _) = ui.allocate_exact_size(egui::vec2(32.0, 32.0), egui::Sense::hover());
-                ui.painter().rect_filled(tile, sui::radius::cr(sui::radius::CONTROL + 2.0), p.accent_muted);
-                sui::icons::paint(ui, src.kind.icon(), tile.center(), 16.0, p.accent_primary);
-                ui.vertical(|ui| {
-                    ui.spacing_mut().item_spacing.y = 2.0;
-                    ui.add(egui::TextEdit::singleline(&mut src.name).font(sui::semibold(sui::typography::UI_MD)).frame(false).desired_width(ui.available_width()));
-                    ui.label(RichText::new(src.kind.type_name()).font(sui::regular(sui::typography::UI_XS)).color(p.text_faint));
-                });
-            });
-            if let Some(e) = rt.as_ref().and_then(|r| r.shared.error()) {
-                ui.add_space(sui::space::TIGHT);
-                egui::Frame::new()
-                    .fill(sui::with_alpha(p.status_warning, 0.10))
-                    .stroke(egui::Stroke::new(1.0f32, sui::with_alpha(p.status_warning, 0.35)))
-                    .corner_radius(sui::radius::cr(sui::radius::CONTROL))
-                    .inner_margin(egui::Margin::same(sui::space::BASE as i8))
-                    .show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        ui.horizontal_wrapped(|ui| {
-                            sui::icons::icon(ui, Icon::TriangleAlert, 14.0, p.status_warning);
-                            ui.label(RichText::new(e).color(p.status_warning));
-                        });
-                    });
-            }
-            if let Some(sz) = rt.as_ref().and_then(|r| r.shared.video.size()) {
-                ui.horizontal(|ui| {
-                    sui::chip(ui, &format!("{} × {}", sz.0, sz.1), p.text_muted, sui::ChipStyle::Outline, Some(Icon::Scan), false);
-                    if rt.as_ref().is_some_and(|r| r.shared.is_active()) {
-                        sui::chip(ui, tr!("ON AIR"), p.status_success, sui::ChipStyle::Soft, None, true);
-                    }
-                });
-            }
-
-            sui::section_header(ui, tr!("Source"));
-            let dev = &self.inspector.devices;
-            match &mut src.kind {
-                SourceKind::Color { color, width, height } => {
-                    sui::property_row(ui, tr!("Color"), LABEL_W, |ui| color_field(ui, color));
-                    sui::property_row(ui, tr!("Size"), LABEL_W, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.add(egui::DragValue::new(width).range(1..=8192).suffix(" px"));
-                            ui.label("×");
-                            ui.add(egui::DragValue::new(height).range(1..=8192).suffix(" px"));
-                        });
-                    });
-                }
-                SourceKind::Image { path } => {
-                    sui::property_row(ui, tr!("Image"), LABEL_W, |ui| path_field(ui, path, tr!("Select image"), &[(tr!("Images"), exts(&["png", "jpg", "jpeg", "bmp", "gif", "webp"]))]));
-                }
-                SourceKind::Text(t) => {
-                    sui::property_row(ui, tr!("Text"), LABEL_W, |ui| {
-                        ui.add_enabled(t.from_file.is_none(), egui::TextEdit::multiline(&mut t.text).desired_rows(3).desired_width(f32::INFINITY));
-                    });
-                    sui::property_row(ui, tr!("From file"), LABEL_W, |ui| {
-                        let mut on = t.from_file.is_some();
-                        if ui.add(sui::Toggle::new(&mut on)).changed() {
-                            t.from_file = if on { Some(String::new()) } else { None };
-                        }
-                        if let Some(f) = &mut t.from_file {
-                            path_field(ui, f, tr!("Text file"), &[(tr!("Text"), exts(&["txt"]))]);
-                        }
-                    });
-                    sui::property_row(ui, tr!("Font"), LABEL_W, |ui| {
-                        let mut f = t.font_path.clone();
-                        path_field(ui, &mut f, tr!("Font"), &[(tr!("Fonts"), exts(&["ttf", "otf", "ttc"]))]);
-                        if f != t.font_path {
-                            t.font_path = f;
-                        }
-                        if !t.font_path.is_empty() && ui.add(sui::Button::ghost(tr!("Use system font")).icon(Icon::RotateCcw)).clicked() {
-                            t.font_path.clear();
-                        }
-                    });
-                    sui::property_row(ui, tr!("Size"), LABEL_W, |ui| ui.add(egui::Slider::new(&mut t.size, 8.0..=300.0).suffix(" px")));
-                    sui::property_row(ui, tr!("Color"), LABEL_W, |ui| color_field(ui, &mut t.color));
-                    sui::property_row(ui, tr!("Align"), LABEL_W, |ui| {
-                        sui::segmented(ui, &mut t.align, &[(TextAlign::Left, None, tr!("Left")), (TextAlign::Center, None, tr!("Center")), (TextAlign::Right, None, tr!("Right"))], true);
-                    });
-                    sui::property_row(ui, tr!("Outline"), LABEL_W, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.add(sui::Toggle::new(&mut t.outline));
-                            ui.add_enabled(t.outline, egui::DragValue::new(&mut t.outline_size).range(0.5..=24.0).speed(0.1).suffix(" px"));
-                            ui.add_enabled_ui(t.outline, |ui| ui.color_edit_button_srgba_unmultiplied(&mut t.outline_color));
-                        });
-                    });
-                    sui::property_row(ui, tr!("Background"), LABEL_W, |ui| color_field(ui, &mut t.background));
-                    sui::property_row(ui, tr!("Padding"), LABEL_W, |ui| ui.add(egui::DragValue::new(&mut t.padding).range(0..=200).suffix(" px")));
-                    sui::property_row(ui, tr!("Wrap"), LABEL_W, |ui| ui.add(egui::DragValue::new(&mut t.wrap_width).range(0..=8192).suffix(" px")));
-                }
-                SourceKind::Browser(b) => {
-                    // Edits go to a draft (a browser restarts on every change): Apply / Enter.
-                    let did = egui::Id::new(("browser-draft", id));
-                    let (base, mut draft): (crate::model::BrowserSettings, crate::model::BrowserSettings) =
-                        ui.data_mut(|d| d.get_temp(did)).filter(|(base, _): &(crate::model::BrowserSettings, _)| base == b).unwrap_or_else(|| (b.clone(), b.clone()));
-                    let mut apply = false;
-                    sui::property_row(ui, tr!("Address"), LABEL_W, |ui| {
-                        ui.horizontal(|ui| {
-                            let w = ui.available_width() - 30.0;
-                            let r = ui.add(egui::TextEdit::singleline(&mut draft.url).hint_text(tr!("https://… or a local .html file")).desired_width(w));
-                            apply |= r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                            if ui.add(sui::IconButton::new(Icon::FolderOpen).tooltip(tr!("Choose a local page"))).clicked() {
-                                if let Some(f) = pick_file(tr!("Select a page"), &[(tr!("Web pages"), exts(&["html", "htm"])), (tr!("All files"), exts(&["*"]))]) {
-                                    draft.url = f;
-                                    apply = true;
-                                }
-                            }
-                        });
-                    });
-                    sui::property_row(ui, tr!("Size"), LABEL_W, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.add(egui::DragValue::new(&mut draft.width).range(16..=7680).suffix(" px"));
-                            ui.label("×");
-                            ui.add(egui::DragValue::new(&mut draft.height).range(16..=4320).suffix(" px"));
-                        });
-                    });
-                    sui::property_row(ui, tr!("Frame rate"), LABEL_W, |ui| ui.add(egui::DragValue::new(&mut draft.fps).range(1..=60).suffix(" fps")));
-                    sui::property_row(ui, tr!("Audio"), LABEL_W, |ui| ui.add(sui::Toggle::new(&mut draft.audio).label(tr!("play through the mixer"))));
-                    sui::property_row(ui, tr!("Off air"), LABEL_W, |ui| ui.add(sui::Toggle::new(&mut draft.pause_when_hidden).label(tr!("pause rendering"))));
-                    sui::property_row(ui, tr!("Custom CSS"), LABEL_W, |ui| {
-                        ui.add(egui::TextEdit::multiline(&mut draft.css).font(sui::mono(sui::typography::UI_XS)).desired_rows(3).desired_width(f32::INFINITY))
-                    });
-                    let dirty = draft != base;
-                    ui.horizontal(|ui| {
-                        if ui.add_enabled(dirty, sui::Button::new(tr!("Apply")).icon(Icon::Check)).clicked() {
-                            apply = true;
-                        }
-                        if ui.add_enabled(dirty, sui::Button::new(tr!("Revert"))).clicked() {
-                            draft = base.clone();
-                        }
-                    });
-                    if apply {
-                        *b = draft.clone();
-                    }
-                    ui.data_mut(|d| d.insert_temp(did, (b.clone(), draft)));
-                }
-                SourceKind::Media(m) => {
-                    let media_exts: Vec<String> = mkff_codecs::supported_extensions().map(str::to_string).collect();
-                    sui::property_row(ui, tr!("File"), LABEL_W, |ui| path_field(ui, &mut m.path, tr!("Select media"), &[("Media (MKFF)", media_exts), (tr!("All files"), exts(&["*"]))]));
-                    sui::property_row(ui, tr!("Loop"), LABEL_W, |ui| ui.add(sui::Toggle::new(&mut m.looping)));
-                    sui::property_row(ui, tr!("Restart"), LABEL_W, |ui| ui.add(sui::Toggle::new(&mut m.restart_on_activate).label(tr!("when shown on air"))));
-                    sui::property_row(ui, tr!("At end"), LABEL_W, |ui| ui.add(sui::Toggle::new(&mut m.hold_last_frame).label(tr!("keep last frame"))));
-                    sui::property_row(ui, tr!("Audio"), LABEL_W, |ui| ui.add(sui::Toggle::new(&mut m.audio).label(tr!("play through the mixer"))));
-                    sui::property_row(ui, tr!("Speed"), LABEL_W, |ui| ui.add(egui::Slider::new(&mut m.speed_percent, 25..=200).suffix(" %")));
-                }
-                #[cfg(windows)]
-                SourceKind::Display { monitor, cursor } => {
-                    sui::property_row(ui, tr!("Display"), LABEL_W, |ui| {
-                        let label = |i: usize, d: &crate::sources::display::MonitorInfo| trf!("{n}: {w}×{h} at {x},{y}{primary}", n = i + 1, w = d.width, h = d.height, x = d.x, y = d.y, primary = if d.primary { tr!(" · Primary") } else { "" });
-                        let cur = dev.monitors.get(*monitor).map(|d| label(*monitor, d)).unwrap_or_else(|| trf!("Display {n}", n = *monitor + 1));
-                        egui::ComboBox::from_id_salt("monitor").width(ui.available_width()).selected_text(cur).show_ui(ui, |ui| {
-                            for (i, d) in dev.monitors.iter().enumerate() {
-                                ui.selectable_value(monitor, i, label(i, d));
-                            }
-                        });
-                    });
-                    sui::property_row(ui, tr!("Cursor"), LABEL_W, |ui| ui.add(sui::Toggle::new(cursor)));
-                }
-                #[cfg(windows)]
-                SourceKind::Window { target, cursor, method } => {
-                    sui::property_row(ui, tr!("Window"), LABEL_W, |ui| {
-                        let cur = if target.title.is_empty() { tr!("Select a window").to_string() } else { format!("[{}] {}", target.exe, target.title) };
-                        egui::ComboBox::from_id_salt("window").width(ui.available_width()).selected_text(cur).show_ui(ui, |ui| {
-                            for w in &dev.windows {
-                                if ui.selectable_label(w.target == *target, w.label()).clicked() {
-                                    *target = w.target.clone();
-                                }
-                            }
-                        });
-                    });
-                    sui::property_row(ui, tr!("Cursor"), LABEL_W, |ui| ui.add(sui::Toggle::new(cursor)));
-                    use crate::model::CaptureMethod as M;
-                    sui::property_row(ui, tr!("Method"), LABEL_W, |ui| {
-                        sui::segmented(ui, method, &[(M::Auto, None, tr!("Auto")), (M::Wgc, None, tr!("Graphics Capture")), (M::Gdi, None, tr!("GDI"))], false);
-                    });
-                    if *method == M::Gdi {
-                        sui::hint(ui, tr!("GDI makes the window redraw for every frame: slow, and GPU-heavy windows may lag."));
-                    }
-                }
-                #[cfg(windows)]
-                SourceKind::Camera { device, device_name, format } => {
-                    sui::property_row(ui, tr!("Device"), LABEL_W, |ui| {
-                        let cur = if device_name.is_empty() { tr!("Select a device").to_string() } else { device_name.clone() };
-                        egui::ComboBox::from_id_salt("camera").width(ui.available_width()).selected_text(cur).show_ui(ui, |ui| {
-                            for c in &dev.cameras {
-                                if ui.selectable_label(c.link == *device, &c.name).clicked() && c.link != *device {
-                                    *device = c.link.clone();
-                                    *device_name = c.name.clone();
-                                    *format = None;
-                                }
-                            }
-                        });
-                        if dev.cameras.is_empty() {
-                            sui::hint(ui, tr!("No video capture devices found"));
-                        }
-                    });
-                    sui::property_row(ui, tr!("Format"), LABEL_W, |ui| {
-                        let formats = crate::sources::camera::cached_formats(device).unwrap_or_default();
-                        let fmt = |f: &crate::model::CameraFormat| format!("{}×{} @ {:.2} fps", f.width, f.height, f.fps_num as f64 / f.fps_den.max(1) as f64);
-                        let cur = format.as_ref().map(fmt).unwrap_or_else(|| tr!("Best up to 1080p").into());
-                        egui::ComboBox::from_id_salt("camfmt").width(ui.available_width()).selected_text(cur).show_ui(ui, |ui| {
-                            ui.selectable_value(format, None, tr!("Best up to 1080p"));
-                            for f in &formats {
-                                ui.selectable_value(format, Some(*f), fmt(f));
-                            }
-                        });
-                    });
-                }
-                SourceKind::AudioInput { device } => {
-                    sui::property_row(ui, tr!("Device"), LABEL_W, |ui| device_combo(ui, "in-dev", device, &dev.inputs));
-                }
-                SourceKind::AudioOutput { device } => {
-                    sui::property_row(ui, tr!("Device"), LABEL_W, |ui| device_combo(ui, "out-dev", device, &dev.outputs));
-                    sui::hint(ui, tr!("Captures what this playback device plays (WASAPI loopback)."));
-                }
-                #[cfg(windows)]
-                SourceKind::AppAudio { mode, exe, title } => {
-                    use crate::model::AppAudioMode as M;
-                    sui::property_row(ui, tr!("Capture"), LABEL_W, |ui| {
-                        sui::segmented(ui, mode, &[(M::System, None, tr!("All apps")), (M::Only, None, tr!("One app")), (M::AllExcept, None, tr!("All except"))], false);
-                    });
-                    if *mode != M::System {
-                        sui::property_row(ui, tr!("Application"), LABEL_W, |ui| {
-                            let cur = if exe.is_empty() { tr!("Select an application").to_string() } else { exe.clone() };
-                            egui::ComboBox::from_id_salt("app-audio").width(ui.available_width()).selected_text(cur).show_ui(ui, |ui| {
-                                for a in &dev.apps {
-                                    if ui.selectable_label(a.exe.eq_ignore_ascii_case(exe), format!("{} — {}", a.exe, a.title)).clicked() {
-                                        *exe = a.exe.clone();
-                                        *title = a.title.clone();
-                                    }
-                                }
-                            });
-                        });
-                    }
-                    sui::hint(
-                        ui,
-                        match mode {
-                            M::System => tr!("Everything the system plays except LiveBroadcaster itself, whichever device it goes to."),
-                            M::Only => tr!("Only this application's sound (with its helper processes); picks it up again when it restarts."),
-                            M::AllExcept => tr!("Everything except this application (and LiveBroadcaster)."),
-                        },
-                    );
-                }
-                #[cfg(not(windows))]
-                _ => {
-                    sui::hint(ui, tr!("Not available on this platform"));
-                }
-            }
-
-            // Monitoring (sources with sound).
-            if src.kind.has_audio() {
-                sui::section_header(ui, tr!("Audio"));
-                let mut mode = src.monitor_mode();
-                sui::property_row(ui, tr!("Monitor"), LABEL_W, |ui| {
-                    let opts = crate::model::MonitorMode::ALL.map(|m| (m, None, m.name()));
-                    if sui::segmented(ui, &mut mode, &opts, false) {
-                        src.monitor = Some(mode);
-                    }
-                });
-                sui::hint(
-                    ui,
-                    match mode {
-                        crate::model::MonitorMode::Off => tr!("Goes to the stream / recording only; you don't hear it here."),
-                        crate::model::MonitorMode::MonitorOnly => tr!("You hear it on the monitoring device (Settings → Audio); it is left out of the stream / recording."),
-                        crate::model::MonitorMode::MonitorAndOutput => tr!("You hear it on the monitoring device (Settings → Audio), and it goes to the stream / recording."),
-                    },
-                );
-                if matches!(src.kind, SourceKind::AudioOutput { .. }) && mode.heard() {
-                    sui::hint(ui, tr!("Monitoring a playback-device capture on that same device feeds it back into itself."));
-                }
-            }
-
-            // Media transport.
-            if let (SourceKind::Media(_), Some(ctl)) = (&src.kind, rt.as_ref().and_then(|r| r.shared.media.as_ref())) {
-                sui::section_header(ui, tr!("Playback"));
-                let info = ctl.info.lock().clone();
-                if !info.is_empty() {
-                    sui::hint(ui, info);
-                }
-                let pos = ctl.position_ms.load(Ordering::Relaxed) as f32 / 1000.0;
-                let dur = ctl.duration_ms.load(Ordering::Relaxed) as f32 / 1000.0;
-                let mut v = self.inspector.seek.unwrap_or(pos);
-                let mut frac = if dur > 0.0 { v / dur } else { 0.0 };
-                let r = ui.add(sui::Fader::new(&mut frac));
-                v = frac * dur;
-                if r.dragged() {
-                    self.inspector.seek = Some(v);
-                }
-                if r.drag_stopped() || (r.changed() && !r.dragged()) {
-                    ctl.seek(v as f64);
-                    self.inspector.seek = None;
-                }
-                ui.horizontal(|ui| {
-                    let paused = ctl.paused.load(Ordering::Relaxed);
-                    if ui.add(sui::IconButton::new(if paused { Icon::Play } else { Icon::Pause }).framed(true).tooltip(if paused { tr!("Play") } else { tr!("Pause") })).clicked() {
-                        ctl.send(if paused { MediaCommand::Play } else { MediaCommand::Pause });
-                    }
-                    if ui.add(sui::IconButton::new(Icon::Square).framed(true).tooltip(tr!("Stop"))).clicked() {
-                        ctl.send(MediaCommand::Stop);
-                    }
-                    if ui.add(sui::IconButton::new(Icon::RotateCcw).framed(true).tooltip(tr!("Restart"))).clicked() {
-                        ctl.send(MediaCommand::Restart);
-                    }
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.label(RichText::new(format!("{} / {}", mmss(v), mmss(dur))).font(sui::mono(sui::typography::UI_XS)).color(p.text_muted));
-                    });
-                });
-                if !rt.as_ref().is_some_and(|r| r.shared.is_active()) {
-                    sui::hint(ui, tr!("Plays while the layer is visible in the program scene."));
-                }
-            }
-
-            // Transform of the selected layer.
-            if let Some(item) = item.as_ref().filter(|_| kind.has_video()) {
-                self.transform_section(ui, item.id);
-            }
-
-            sui::section_header(ui, tr!("Source actions"));
-            ui.horizontal(|ui| {
-            if matches!(kind, SourceKind::Display { .. } | SourceKind::Window { .. } | SourceKind::Camera { .. } | SourceKind::AudioInput { .. } | SourceKind::AudioOutput { .. } | SourceKind::AppAudio { .. })
-                && ui.add(sui::Button::new(tr!("Refresh")).icon(Icon::RefreshCw)).clicked()
-            {
-                refresh = true;
-            }
-            if ui.add(sui::Button::new(tr!("Restart")).icon(Icon::RotateCcw)).clicked() {
-                restart = true;
-            }
-            });
-        });
-        if refresh {
-            self.inspector.devices_for = None;
-        }
-        if restart {
-            self.engine.restart_source(id);
         }
     }
 
-    fn transform_section(&mut self, ui: &mut egui::Ui, item_id: Id) {
-        let src_size = self.item_source(item_id).and_then(|s| self.source_size(s));
-        let mut action = None;
-        if let Some(item) = self.item_mut(item_id) {
-            sui::section_header(ui, tr!("Transform"));
-            sui::property_row(ui, tr!("Position"), LABEL_W, |ui| {
-                ui.horizontal(|ui| {
-                    ui.add(egui::DragValue::new(&mut item.pos[0]).speed(1.0).prefix("X "));
-                    ui.add(egui::DragValue::new(&mut item.pos[1]).speed(1.0).prefix("Y "));
-                });
-            });
-            if let Some(sz) = src_size {
-                let [mut w, mut h] = item.display_size(sz);
-                let cw = sz.0.saturating_sub(item.crop[0] + item.crop[2]).max(1) as f32;
-                let chh = sz.1.saturating_sub(item.crop[1] + item.crop[3]).max(1) as f32;
-                sui::property_row(ui, tr!("Size"), LABEL_W, |ui| {
-                    ui.horizontal(|ui| {
-                        if ui.add(egui::DragValue::new(&mut w).speed(1.0).range(1.0..=16384.0).prefix("W ")).changed() {
-                            item.scale[0] = w / cw;
-                        }
-                        if ui.add(egui::DragValue::new(&mut h).speed(1.0).range(1.0..=16384.0).prefix("H ")).changed() {
-                            item.scale[1] = h / chh;
-                        }
-                    });
-                });
+    pub(super) fn properties_tab(&self, u: &mut Ui) -> El {
+        let Some(src) = self.inspect.and_then(|id| self.col.source(id)) else {
+            return fields::empty(u, &icons::SLIDERS_HORIZONTAL, tr!("Nothing selected"), tr!("Select a layer, or the slider icon on an audio channel"));
+        };
+        let k = u.k;
+        let id = src.id;
+        let rt = self.engine.runtime(id);
+        let mut out: Vec<El> = Vec::new();
+
+        // Header: icon, editable name, type.
+        let name = text_input(self, &format!("name-{id}"), &src.name, move |s, v| {
+            if let Some(src) = s.col.source_mut(id) {
+                src.name = v;
             }
-            sui::property_row(ui, tr!("Crop"), LABEL_W, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    for (i, l) in ["L ", "T ", "R ", "B "].iter().enumerate() {
-                        ui.add(egui::DragValue::new(&mut item.crop[i]).speed(1.0).range(0..=8192).prefix(*l));
-                    }
-                });
-            });
-            sui::property_row(ui, tr!("Opacity"), LABEL_W, |ui| ui.add(egui::Slider::new(&mut item.opacity, 0..=100).suffix(" %")));
-            sui::property_row(ui, "", LABEL_W, |ui| {
-                ui.horizontal(|ui| {
-                    for (icon, tip, a) in [(Icon::Maximize, tr!("Fit"), ItemAction::Fit), (Icon::Scan, tr!("Stretch"), ItemAction::Stretch), (Icon::Move, tr!("Center"), ItemAction::Center), (Icon::RotateCcw, tr!("Reset"), ItemAction::Reset)] {
-                        if ui.add(sui::IconButton::new(icon).framed(true).tooltip(tip)).clicked() {
-                            action = Some(a);
-                        }
-                    }
-                });
-            });
+        });
+        out.push(row().w_full().gap(10.0).center_y().children([
+            row().size(32.0, 32.0).center().radius(k.radius.md).fill(k.c.layer_01).child(icon(src.kind.icon(), 16.0).color(k.c.text_base)),
+            row().grow(1.0).min_w(0.0).child(name.label(src.kind.type_name()).build(k)),
+        ]));
+        let mut facts = row().w_full().gap(6.0).center_y().child(text(src.kind.type_name()).font(k.ty.text_xsmall).color(k.c.text_muted).grow(1.0).min_w(0.0).truncate());
+        if let Some((w, h)) = rt.as_ref().and_then(|r| r.shared.video.size()) {
+            facts = facts.child(Badge::new(format!("{w} × {h}")).variant(BadgeVariant::Neutral).build(k));
+            if rt.as_ref().is_some_and(|r| r.shared.is_active()) {
+                facts = facts.child(Badge::new(tr!("ON AIR")).variant(BadgeVariant::Success).build(k));
+            }
         }
-        if let Some(a) = action {
-            self.item_action(item_id, a);
+        out.push(facts);
+        if let Some(e) = rt.as_ref().and_then(|r| r.shared.error()) {
+            out.push(rune_kit::Callout::warning().description(e).build(k));
         }
+
+        out.push(section(u, tr!("Source")));
+        self.source_section(u, src, &mut out);
+
+        if src.kind.has_audio() {
+            out.push(Divider::horizontal().build(k));
+            out.push(section(u, tr!("Audio")));
+            self.monitor_section(u, src, &mut out);
+        }
+        if let (SourceKind::Media(_), Some(ctl)) = (&src.kind, rt.as_ref().and_then(|r| r.shared.media.as_ref())) {
+            out.push(Divider::horizontal().build(k));
+            out.push(section(u, tr!("Playback")));
+            self.playback_section(u, id, ctl, rt.as_ref().is_some_and(|r| r.shared.is_active()), &mut out);
+        }
+        // Transform of the selected layer.
+        let item = self.selected_item.and_then(|i| self.col.scene(self.col.current_scene)?.items.iter().find(|it| it.id == i && it.source == id));
+        if let Some(item) = item.filter(|_| src.kind.has_video()) {
+            out.push(Divider::horizontal().build(k));
+            out.push(section(u, tr!("Transform")));
+            self.transform_section(u, item, &mut out);
+        }
+
+        out.push(Divider::horizontal().build(k));
+        out.push(section(u, tr!("Source actions")));
+        let mut actions = row().gap(8.0);
+        if matches!(
+            src.kind,
+            SourceKind::Display { .. } | SourceKind::Window { .. } | SourceKind::Camera { .. } | SourceKind::AudioInput { .. } | SourceKind::AudioOutput { .. } | SourceKind::AppAudio { .. }
+        ) {
+            actions = actions.child(fields::button(tr!("Refresh"), &icons::REFRESH_CW, ButtonVariant::Neutral).on_press(|s: &mut Studio| s.inspector.devices_for = None).build(k).key("refresh"));
+        }
+        out.push(actions.child(fields::button(tr!("Restart"), &icons::ROTATE_CCW, ButtonVariant::Neutral).on_press(move |s: &mut Studio| s.engine.restart_source(id)).build(k).key("restart")));
+        col().key(format!("source-{id}")).w_full().gap(10.0).children(out)
+    }
+
+    fn source_section(&self, u: &mut Ui, src: &SourceConfig, out: &mut Vec<El>) {
+        let id = src.id;
+        let key = |name: &str| format!("{name}-{id}");
+        match &src.kind {
+            SourceKind::Color { color: c, width, height } => {
+                let well = color(u, self, &key("color"), tr!("Color"), *c, set!(id, SourceKind::Color { color, .. } => |v| *color = v));
+                out.push(prop(u, tr!("Color"), well));
+                let w = whole(u, self, &key("w"), *width, 1..=8192, "px", set!(id, SourceKind::Color { width, .. } => |v| *width = v));
+                let h = whole(u, self, &key("h"), *height, 1..=8192, "px", set!(id, SourceKind::Color { height, .. } => |v| *height = v));
+                out.push(prop(u, tr!("Size"), pair(u, w, h)));
+            }
+            SourceKind::Image { path } => {
+                let f = path_field(
+                    u,
+                    &key("image"),
+                    path,
+                    tr!("Select image"),
+                    || vec![(tr!("Images").into(), exts(&["png", "jpg", "jpeg", "bmp", "gif", "webp"]))],
+                    set!(id, SourceKind::Image { path } => |v| *path = v),
+                );
+                out.push(prop(u, tr!("Image"), f));
+            }
+            SourceKind::Text(t) => self.text_section(u, id, t, out),
+            SourceKind::Browser(b) => self.browser_section(u, id, b, out),
+            SourceKind::Media(m) => {
+                let f = path_field(
+                    u,
+                    &key("media"),
+                    &m.path,
+                    tr!("Select media"),
+                    || vec![("Media (MKFF)".into(), mkff_codecs::supported_extensions().map(str::to_string).collect()), (tr!("All files").into(), exts(&["*"]))],
+                    set!(id, SourceKind::Media(m) => |v| m.path = v),
+                );
+                out.push(prop(u, tr!("File"), f));
+                out.push(prop(u, tr!("Loop"), switch(u, &key("loop"), tr!("Loop"), m.looping, None, set!(id, SourceKind::Media(m) => |v| m.looping = v))));
+                out.push(prop(u, tr!("Restart"), switch(u, &key("restart"), tr!("Restart"), m.restart_on_activate, Some(tr!("when shown on air")), set!(id, SourceKind::Media(m) => |v| m.restart_on_activate = v))));
+                out.push(prop(u, tr!("At end"), switch(u, &key("hold"), tr!("At end"), m.hold_last_frame, Some(tr!("keep last frame")), set!(id, SourceKind::Media(m) => |v| m.hold_last_frame = v))));
+                out.push(prop(u, tr!("Audio"), switch(u, &key("audio"), tr!("Audio"), m.audio, Some(tr!("play through the mixer")), set!(id, SourceKind::Media(m) => |v| m.audio = v))));
+                let speed = slider(u, &key("speed"), tr!("Speed"), m.speed_percent as f32, 25.0..=200.0, 1.0, format!("{} %", m.speed_percent), set!(id, SourceKind::Media(m) => |v| m.speed_percent = v.round() as u32));
+                out.push(prop(u, tr!("Speed"), speed));
+            }
+            #[cfg(windows)]
+            SourceKind::Display { monitor, cursor } => {
+                let label = |i: usize, d: &crate::sources::display::MonitorInfo| trf!("{n}: {w}×{h} at {x},{y}{primary}", n = i + 1, w = d.width, h = d.height, x = d.x, y = d.y, primary = if d.primary { tr!(" · Primary") } else { "" });
+                let options = self.inspector.devices.monitors.iter().enumerate().map(|(i, d)| (i.to_string(), label(i, d), true)).collect();
+                let shown = trf!("Display {n}", n = *monitor + 1);
+                let list = select(u, self, &key("monitor"), options, &monitor.to_string(), &shown, None, set!(id, SourceKind::Display { monitor, .. } => |v| *monitor = v.parse().unwrap_or(0)));
+                out.push(prop(u, tr!("Display"), list));
+                out.push(prop(u, tr!("Cursor"), switch(u, &key("cursor"), tr!("Cursor"), *cursor, None, set!(id, SourceKind::Display { cursor, .. } => |v| *cursor = v))));
+            }
+            #[cfg(windows)]
+            SourceKind::Window { target, cursor, method } => {
+                use crate::model::CaptureMethod as M;
+                // The windows have no id of their own that lasts: the list's order is.
+                let windows: Vec<_> = self.inspector.devices.windows.iter().map(|w| w.target.clone()).collect();
+                let options = self.inspector.devices.windows.iter().enumerate().map(|(i, w)| (i.to_string(), w.label(), true)).collect();
+                let current = windows.iter().position(|w| w == target).map(|i| i.to_string()).unwrap_or_default();
+                let shown = if target.title.is_empty() { tr!("Select a window").to_string() } else { format!("[{}] {}", target.exe, target.title) };
+                let list = select(
+                    u,
+                    self,
+                    &key("window"),
+                    options,
+                    &current,
+                    &shown,
+                    None,
+                    set!(id, SourceKind::Window { target, .. } => |v| if let Some(w) = v.parse::<usize>().ok().and_then(|i| windows.get(i)) {
+                        *target = w.clone();
+                    }),
+                );
+                out.push(prop(u, tr!("Window"), list));
+                out.push(prop(u, tr!("Cursor"), switch(u, &key("cursor"), tr!("Cursor"), *cursor, None, set!(id, SourceKind::Window { cursor, .. } => |v| *cursor = v))));
+                let methods = segmented(u, &key("method"), &[(M::Auto, tr!("Auto")), (M::Wgc, tr!("Graphics Capture")), (M::Gdi, tr!("GDI"))], *method, set!(id, SourceKind::Window { method, .. } => |v| *method = v));
+                out.push(prop(u, tr!("Method"), methods.build(u.k)));
+                if *method == M::Gdi {
+                    out.push(hint(u, tr!("GDI makes the window redraw for every frame: slow, and GPU-heavy windows may lag.")));
+                }
+            }
+            #[cfg(windows)]
+            SourceKind::Camera { device, device_name, format } => {
+                let cameras: Vec<(String, String)> = self.inspector.devices.cameras.iter().map(|c| (c.link.clone(), c.name.clone())).collect();
+                let options = cameras.iter().map(|(l, n)| (l.clone(), n.clone(), true)).collect();
+                let shown = if device_name.is_empty() { tr!("Select a device").to_string() } else { device_name.clone() };
+                let none = cameras.is_empty();
+                let list = select(
+                    u,
+                    self,
+                    &key("camera"),
+                    options,
+                    device,
+                    &shown,
+                    None,
+                    set!(id, SourceKind::Camera { device, device_name, format } => |v| if let Some((l, n)) = cameras.iter().find(|c| c.0 == v && v != device.as_str()) {
+                        *device = l.clone();
+                        *device_name = n.clone();
+                        *format = None;
+                    }),
+                );
+                out.push(prop(u, tr!("Device"), list));
+                if none {
+                    out.push(hint(u, tr!("No video capture devices found")));
+                }
+                let formats = crate::sources::camera::cached_formats(device).unwrap_or_default();
+                let fmt = |f: &crate::model::CameraFormat| format!("{}×{} @ {:.2} fps", f.width, f.height, f.fps_num as f64 / f.fps_den.max(1) as f64);
+                let mut options = vec![("best".to_string(), tr!("Best up to 1080p").to_string(), true)];
+                options.extend(formats.iter().enumerate().map(|(i, f)| (i.to_string(), fmt(f), true)));
+                let current = match format {
+                    None => "best".to_string(),
+                    Some(f) => formats.iter().position(|x| x == f).map(|i| i.to_string()).unwrap_or_default(),
+                };
+                let shown = format.as_ref().map(fmt).unwrap_or_default();
+                let list = select(u, self, &key("format"), options, &current, &shown, None, set!(id, SourceKind::Camera { format, .. } => |v| *format = v.parse::<usize>().ok().and_then(|i| formats.get(i).copied())));
+                out.push(prop(u, tr!("Format"), list));
+            }
+            SourceKind::AudioInput { device } => {
+                let list = self.device_select(u, &key("input"), device, &self.inspector.devices.inputs, set!(id, SourceKind::AudioInput { device } => |v| *device = v));
+                out.push(prop(u, tr!("Device"), list));
+            }
+            SourceKind::AudioOutput { device } => {
+                let list = self.device_select(u, &key("output"), device, &self.inspector.devices.outputs, set!(id, SourceKind::AudioOutput { device } => |v| *device = v));
+                out.push(prop(u, tr!("Device"), list));
+                out.push(hint(u, tr!("Captures what this playback device plays (WASAPI loopback).")));
+            }
+            #[cfg(windows)]
+            SourceKind::AppAudio { mode, exe, .. } => {
+                use crate::model::AppAudioMode as M;
+                let modes = segmented(u, &key("mode"), &[(M::System, tr!("All apps")), (M::Only, tr!("One app")), (M::AllExcept, tr!("All except"))], *mode, set!(id, SourceKind::AppAudio { mode, .. } => |v| *mode = v));
+                out.push(prop(u, tr!("Capture"), modes.build(u.k)));
+                if *mode != M::System {
+                    let apps: Vec<(String, String)> = self.inspector.devices.apps.iter().map(|a| (a.exe.clone(), a.title.clone())).collect();
+                    let options = apps.iter().map(|(e, t)| (e.to_ascii_lowercase(), format!("{e} — {t}"), true)).collect();
+                    let shown = if exe.is_empty() { tr!("Select an application").to_string() } else { exe.clone() };
+                    let list = select(
+                        u,
+                        self,
+                        &key("app"),
+                        options,
+                        &exe.to_ascii_lowercase(),
+                        &shown,
+                        None,
+                        set!(id, SourceKind::AppAudio { exe, title, .. } => |v| if let Some((e, t)) = apps.iter().find(|a| a.0.eq_ignore_ascii_case(v)) {
+                            *exe = e.clone();
+                            *title = t.clone();
+                        }),
+                    );
+                    out.push(prop(u, tr!("Application"), list));
+                }
+                out.push(hint(
+                    u,
+                    match mode {
+                        M::System => tr!("Everything the system plays except LiveBroadcaster itself, whichever device it goes to."),
+                        M::Only => tr!("Only this application's sound (with its helper processes); picks it up again when it restarts."),
+                        M::AllExcept => tr!("Everything except this application (and LiveBroadcaster)."),
+                    },
+                ));
+            }
+            #[cfg(not(windows))]
+            _ => out.push(hint(u, tr!("Not available on this platform"))),
+        }
+    }
+
+    fn device_select(&self, u: &mut Ui, key: &str, device: &Option<String>, list: &[(String, String)], set: impl Fn(&mut Studio, Option<String>) + Clone + 'static) -> El {
+        // Ids are never empty, so an empty one can stand for the default.
+        let mut options = vec![(String::new(), tr!("System default").to_string(), true)];
+        options.extend(list.iter().map(|(i, n)| (i.clone(), n.clone(), true)));
+        select(u, self, key, options, device.as_deref().unwrap_or(""), tr!("Unavailable device"), None, move |s, v| set(s, (!v.is_empty()).then(|| v.to_string())))
+    }
+
+    fn text_section(&self, u: &mut Ui, id: Id, t: &TextSettings, out: &mut Vec<El>) {
+        let k = u.k;
+        let key = |name: &str| format!("{name}-{id}");
+        let area = text_area(self, &key("text"), &t.text, set!(id, SourceKind::Text(t) => |v| t.text = v)).label(tr!("Text")).disabled(t.from_file.is_some()).build(k).key(key("text"));
+        out.push(prop(u, tr!("Text"), area));
+        let mut from = col().w_full().gap(6.0).items_start().child(switch(u, &key("from-file"), tr!("From file"), t.from_file.is_some(), None, set!(id, SourceKind::Text(t) => |v| t.from_file = v.then(String::new))));
+        if let Some(f) = &t.from_file {
+            from = from.child(path_field(u, &key("text-file"), f, tr!("Text file"), || vec![(tr!("Text").into(), exts(&["txt"]))], set!(id, SourceKind::Text(t) => |v| t.from_file = Some(v))));
+        }
+        out.push(prop(u, tr!("From file"), from));
+        let mut font = col().w_full().gap(6.0).items_start().child(path_field(
+            u,
+            &key("font"),
+            &t.font_path,
+            tr!("Font"),
+            || vec![(tr!("Fonts").into(), exts(&["ttf", "otf", "ttc"]))],
+            set!(id, SourceKind::Text(t) => |v| t.font_path = v),
+        ));
+        if !t.font_path.is_empty() {
+            let clear = set!(id, SourceKind::Text(t) => |v| t.font_path = v);
+            font = font.child(fields::button(tr!("Use system font"), &icons::ROTATE_CCW, ButtonVariant::Ghost).on_press(move |s: &mut Studio| clear(s, String::new())).build(k).key(key("font-clear")));
+        }
+        out.push(prop(u, tr!("Font"), font));
+        out.push(prop(u, tr!("Size"), slider(u, &key("size"), tr!("Size"), t.size, 8.0..=300.0, 1.0, format!("{:.0} px", t.size), set!(id, SourceKind::Text(t) => |v| t.size = v))));
+        let well = color(u, self, &key("ink"), tr!("Color"), t.color, set!(id, SourceKind::Text(t) => |v| t.color = v));
+        out.push(prop(u, tr!("Color"), well));
+        let align = segmented(u, &key("align"), &[(TextAlign::Left, tr!("Left")), (TextAlign::Center, tr!("Center")), (TextAlign::Right, tr!("Right"))], t.align, set!(id, SourceKind::Text(t) => |v| t.align = v));
+        out.push(prop(u, tr!("Align"), align.build(k)));
+        let mut outline = col().gap(6.0).items_start().child(switch(u, &key("outline"), tr!("Outline"), t.outline, None, set!(id, SourceKind::Text(t) => |v| t.outline = v)));
+        if t.outline {
+            let size = number(self, &key("outline-size"), t.outline_size as f64, 0.5..=24.0, 0.5, set!(id, SourceKind::Text(t) => |v| t.outline_size = v as f32)).decimals(1).suffix("px").label(tr!("Outline")).width(Some(96.0)).build(k);
+            let ink = color(u, self, &key("outline-ink"), tr!("Outline"), t.outline_color, set!(id, SourceKind::Text(t) => |v| t.outline_color = v));
+            outline = outline.child(row().gap(6.0).center_y().children([size.key(key("outline-size")), ink]));
+        }
+        out.push(prop(u, tr!("Outline"), outline));
+        let back = color(u, self, &key("back"), tr!("Background"), t.background, set!(id, SourceKind::Text(t) => |v| t.background = v));
+        out.push(prop(u, tr!("Background"), back));
+        out.push(prop(u, tr!("Padding"), whole(u, self, &key("padding"), t.padding, 0..=200, "px", set!(id, SourceKind::Text(t) => |v| t.padding = v))));
+        out.push(prop(u, tr!("Wrap"), whole(u, self, &key("wrap"), t.wrap_width, 0..=8192, "px", set!(id, SourceKind::Text(t) => |v| t.wrap_width = v))));
+    }
+
+    /// Change the draft of the browser source `id`.
+    fn edit_browser(&mut self, id: Id, f: impl FnOnce(&mut BrowserSettings)) {
+        let Some(SourceKind::Browser(b)) = self.col.source(id).map(|s| &s.kind) else { return };
+        let mut d = match self.inspector.browser.take() {
+            Some(d) if d.id == id && d.base == *b => d,
+            _ => BrowserDraft { id, base: b.clone(), draft: b.clone() },
+        };
+        f(&mut d.draft);
+        self.inspector.browser = Some(d);
+    }
+
+    fn apply_browser(&mut self, id: Id) {
+        let Some(d) = self.inspector.browser.take().filter(|d| d.id == id) else { return };
+        if let Some(SourceKind::Browser(b)) = self.col.source_mut(id).map(|s| &mut s.kind) {
+            *b = d.draft;
+        }
+    }
+
+    fn browser_section(&self, u: &mut Ui, id: Id, b: &BrowserSettings, out: &mut Vec<El>) {
+        let k = u.k;
+        let key = |name: &str| format!("{name}-{id}");
+        let d = self.inspector.browser.as_ref().filter(|d| d.id == id && d.base == *b).map(|d| &d.draft).unwrap_or(b);
+        let url = text_input(self, &key("url"), &d.url, move |s, v| s.edit_browser(id, |d| d.url = v))
+            .label(tr!("Address"))
+            .placeholder(tr!("https://… or a local .html file"))
+            .on_submit(move |s: &mut Studio, _: &mut Tx| s.apply_browser(id))
+            .build(k);
+        let local = tool(&icons::FOLDER_OPEN, tr!("Choose a local page")).variant(IconButtonVariant::Outline).side(28.0).on_press(move |_: &mut Studio, tx: &mut Tx| {
+            fields::pick_file(tx, tr!("Select a page"), vec![(tr!("Web pages").into(), exts(&["html", "htm"])), (tr!("All files").into(), exts(&["*"]))], move |s, p| {
+                s.edit_browser(id, |d| d.url = p);
+                s.apply_browser(id);
+            });
+        });
+        out.push(prop(u, tr!("Address"), row().w_full().gap(6.0).children([row().grow(1.0).min_w(0.0).child(url).key(key("url")), local.build(k).key(key("local"))])));
+        let w = whole(u, self, &key("bw"), d.width, 16..=7680, "px", move |s, v| s.edit_browser(id, |d| d.width = v));
+        let h = whole(u, self, &key("bh"), d.height, 16..=4320, "px", move |s, v| s.edit_browser(id, |d| d.height = v));
+        out.push(prop(u, tr!("Size"), pair(u, w, h)));
+        out.push(prop(u, tr!("Frame rate"), whole(u, self, &key("bfps"), d.fps, 1..=60, "fps", move |s, v| s.edit_browser(id, |d| d.fps = v))));
+        out.push(prop(u, tr!("Audio"), switch(u, &key("baudio"), tr!("Audio"), d.audio, Some(tr!("play through the mixer")), move |s, v| s.edit_browser(id, |d| d.audio = v))));
+        out.push(prop(u, tr!("Off air"), switch(u, &key("bpause"), tr!("Off air"), d.pause_when_hidden, Some(tr!("pause rendering")), move |s, v| s.edit_browser(id, |d| d.pause_when_hidden = v))));
+        let css = text_area(self, &key("css"), &d.css, move |s, v| s.edit_browser(id, |d| d.css = v)).label(tr!("Custom CSS")).build(k).key(key("css"));
+        out.push(prop(u, tr!("Custom CSS"), css));
+        let dirty = d != b;
+        out.push(row().gap(8.0).children([
+            fields::button(tr!("Apply"), &icons::CHECK, ButtonVariant::Contrast).disabled(!dirty).on_press(move |s: &mut Studio| s.apply_browser(id)).build(k).key(key("apply")),
+            fields::button(tr!("Revert"), &icons::ROTATE_CCW, ButtonVariant::Neutral).disabled(!dirty).on_press(|s: &mut Studio| s.inspector.browser = None).build(k).key(key("revert")),
+        ]));
+    }
+
+    fn monitor_section(&self, u: &mut Ui, src: &SourceConfig, out: &mut Vec<El>) {
+        let id = src.id;
+        let mode = src.monitor_mode();
+        let options = MonitorMode::ALL.iter().enumerate().map(|(i, m)| (i.to_string(), m.name().to_string(), true)).collect();
+        let current = MonitorMode::ALL.iter().position(|m| *m == mode).unwrap_or(0).to_string();
+        let pick = select(u, self, &format!("monitor-mode-{id}"), options, &current, "", None, move |s, v| {
+            if let (Some(src), Some(m)) = (s.col.source_mut(id), v.parse::<usize>().ok().and_then(|i| MonitorMode::ALL.get(i).copied())) {
+                src.monitor = Some(m);
+            }
+        });
+        out.push(prop(u, tr!("Monitor"), pick));
+        out.push(hint(
+            u,
+            match mode {
+                MonitorMode::Off => tr!("Goes to the stream / recording only; you don't hear it here."),
+                MonitorMode::MonitorOnly => tr!("You hear it on the monitoring device (Settings → Audio); it is left out of the stream / recording."),
+                MonitorMode::MonitorAndOutput => tr!("You hear it on the monitoring device (Settings → Audio), and it goes to the stream / recording."),
+            },
+        ));
+        if matches!(src.kind, SourceKind::AudioOutput { .. }) && mode.heard() {
+            out.push(warning(u, tr!("Monitoring a playback-device capture on that same device feeds it back into itself.")));
+        }
+    }
+
+    fn with_media(&self, id: Id, f: impl FnOnce(&MediaControl)) {
+        if let Some(ctl) = self.engine.runtime(id).as_ref().and_then(|r| r.shared.media.as_ref()) {
+            f(ctl);
+        }
+    }
+
+    fn playback_section(&self, u: &Ui, id: Id, ctl: &MediaControl, active: bool, out: &mut Vec<El>) {
+        let k = u.k;
+        let info = ctl.info.lock().clone();
+        if !info.is_empty() {
+            out.push(hint(u, info));
+        }
+        let dur = ctl.duration_ms.load(Ordering::Relaxed) as f32 / 1000.0;
+        let at = self.inspector.seek.unwrap_or(ctl.position_ms.load(Ordering::Relaxed) as f32 / 1000.0);
+        let seek = Slider::new(format!("seek-{id}"), if dur > 0.0 { (at / dur).clamp(0.0, 1.0) } else { 0.0 })
+            .range(0.0..=1.0)
+            .step(0.001)
+            .keyboard_step(0.02)
+            .label(tr!("Playback"))
+            .hide_label()
+            .fill()
+            .value_text(mmss(at))
+            .disabled(dur <= 0.0)
+            .on_change(move |s: &mut Studio, v, done| {
+                s.inspector.seek = (!done).then_some(v * dur);
+                if done {
+                    s.with_media(id, |ctl| ctl.seek((v * dur) as f64));
+                }
+            });
+        out.push(seek.build(k));
+        let paused = ctl.paused.load(Ordering::Relaxed);
+        let send = |i: &'static rune::Icon, label: &str, c: MediaCommand, key: &str| {
+            tool(i, label).variant(IconButtonVariant::Outline).side(28.0).on_press(move |s: &mut Studio| s.with_media(id, |ctl| ctl.send(c))).build(k).key(format!("{key}-{id}"))
+        };
+        let play = if paused { send(&icons::PLAY, tr!("Play"), MediaCommand::Play, "play") } else { send(&icons::PAUSE, tr!("Pause"), MediaCommand::Pause, "play") };
+        out.push(row().w_full().gap(6.0).center_y().children([
+            play,
+            send(&icons::SQUARE, tr!("Stop"), MediaCommand::Stop, "stop"),
+            send(&icons::ROTATE_CCW, tr!("Restart"), MediaCommand::Restart, "again"),
+            row().grow(1.0).justify_end().child(text(format!("{} / {}", mmss(at), mmss(dur))).font(k.ty.text_xsmall).color(k.c.text_muted)),
+        ]));
+        if !active {
+            out.push(hint(u, tr!("Plays while the layer is visible in the program scene.")));
+        }
+    }
+
+    fn transform_section(&self, u: &Ui, item: &SceneItem, out: &mut Vec<El>) {
+        let k = u.k;
+        let id = item.id;
+        let key = |name: &str| format!("{name}-{id}");
+        let field = |name: &str, prefix: &str, label: &str, value: f64, range: std::ops::RangeInclusive<f64>, set: Box<dyn Fn(&mut SceneItem, f64)>| {
+            number(self, &key(name), value, range, 1.0, move |s, v| {
+                if let Some(it) = s.item_mut(id) {
+                    set(it, v);
+                }
+            })
+            .decimals(0)
+            .prefix(prefix)
+            .label(label)
+            .width(Some(96.0))
+            .build(k)
+            .key(key(name))
+        };
+        let far = -100_000.0..=100_000.0;
+        out.push(prop(
+            u,
+            tr!("Position"),
+            row().gap(6.0).children([
+                field("x", "X", tr!("Position"), item.pos[0] as f64, far.clone(), Box::new(|i, v| i.pos[0] = v as f32)),
+                field("y", "Y", tr!("Position"), item.pos[1] as f64, far, Box::new(|i, v| i.pos[1] = v as f32)),
+            ]),
+        ));
+        if let Some(sz) = self.source_size(item.source) {
+            let [w, h] = item.display_size(sz);
+            let cw = sz.0.saturating_sub(item.crop[0] + item.crop[2]).max(1) as f64;
+            let ch = sz.1.saturating_sub(item.crop[1] + item.crop[3]).max(1) as f64;
+            out.push(prop(
+                u,
+                tr!("Size"),
+                row().gap(6.0).children([
+                    field("sw", "W", tr!("Size"), w as f64, 1.0..=16384.0, Box::new(move |i, v| i.scale[0] = (v / cw) as f32)),
+                    field("sh", "H", tr!("Size"), h as f64, 1.0..=16384.0, Box::new(move |i, v| i.scale[1] = (v / ch) as f32)),
+                ]),
+            ));
+        }
+        let crop = |i: usize, name: &str, prefix: &str| field(name, prefix, tr!("Crop"), item.crop[i] as f64, 0.0..=8192.0, Box::new(move |it, v| it.crop[i] = v as u32));
+        out.push(prop(
+            u,
+            tr!("Crop"),
+            col().gap(6.0).children([row().gap(6.0).children([crop(0, "cl", "L"), crop(1, "ct", "T")]), row().gap(6.0).children([crop(2, "cr", "R"), crop(3, "cb", "B")])]),
+        ));
+        let opacity = slider(u, &key("opacity"), tr!("Opacity"), item.opacity as f32, 0.0..=100.0, 1.0, format!("{} %", item.opacity), move |s, v| {
+            if let Some(it) = s.item_mut(id) {
+                it.opacity = v.round() as u8;
+            }
+        });
+        out.push(prop(u, tr!("Opacity"), opacity));
+        let act = |i: &'static rune::Icon, label: &str, a: ItemAction, name: &str| {
+            tool(i, label).variant(IconButtonVariant::Outline).side(28.0).on_press(move |s: &mut Studio| s.item_action(id, a)).build(k).key(key(name))
+        };
+        out.push(prop(
+            u,
+            "",
+            row().gap(6.0).children([
+                act(&icons::MAXIMIZE, tr!("Fit"), ItemAction::Fit, "fit"),
+                act(&icons::MAXIMIZE_2, tr!("Stretch"), ItemAction::Stretch, "stretch"),
+                act(&icons::MOVE, tr!("Center"), ItemAction::Center, "center"),
+                act(&icons::ROTATE_CCW, tr!("Reset"), ItemAction::Reset, "reset"),
+            ]),
+        ));
     }
 }

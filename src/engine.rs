@@ -54,11 +54,36 @@ pub struct Shared {
     pub monitor: Arc<Monitor>,
     pub stats: Stats,
     pub taps: Arc<OutputTaps>,
-    pub repaint: Mutex<Option<eframe::egui::Context>>,
+    /// Wakes the UI (called after each program frame unless `ui_paced`).
+    pub repaint: Mutex<Option<rune::Waker>>,
+    /// The device to composite on, set by the window once Rune has one (and again when Rune
+    /// replaces it).
+    pub gpu: Mutex<Option<Gpu>>,
+    /// Asks the compositor thread to let go of everything it made on the device...
+    pub gpu_release: AtomicBool,
+    /// ...and whether it still holds any of it.
+    pub gpu_held: AtomicBool,
     /// The UI redraws on every vsync by itself (vsync on): no wake-ups per frame needed, and
     /// they would bunch UI frames against vsync, halving the preview rate.
     pub ui_paced: AtomicBool,
     pub quit: AtomicBool,
+}
+
+impl Shared {
+    /// The window is giving its device up: drop everything made on it, and wait (briefly) for the
+    /// compositor thread to do the same. Scenes are composited on the CPU from then on.
+    pub fn release_gpu(&self) {
+        *self.gpu.lock() = None;
+        *self.program_gpu.lock() = None;
+        if !self.gpu_held.load(Ordering::Acquire) {
+            return;
+        }
+        self.gpu_release.store(true, Ordering::Relaxed);
+        let until = Instant::now() + Duration::from_millis(200);
+        while self.gpu_held.load(Ordering::Acquire) && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
 }
 
 pub struct Engine {
@@ -68,8 +93,8 @@ pub struct Engine {
 }
 
 impl Engine {
-    /// Start the engine. With a `gpu` (normally the window's device) scenes are composited on the
-    /// GPU; without one, or if that fails, on the CPU.
+    /// Start the engine. Scenes are composited on the CPU until there is a device, given here or
+    /// later through [`Shared::gpu`] (the window's), and again whenever it is lost.
     pub fn start(collection: SceneCollection, settings: Settings, gpu: Option<Gpu>) -> Engine {
         let taps = Arc::new(OutputTaps::default());
         let shared = Arc::new(Shared {
@@ -87,13 +112,16 @@ impl Engine {
             stats: Stats::default(),
             taps: Arc::clone(&taps),
             repaint: Mutex::new(None),
+            gpu: Mutex::new(gpu),
+            gpu_release: AtomicBool::new(false),
+            gpu_held: AtomicBool::new(false),
             ui_paced: AtomicBool::new(false),
             quit: AtomicBool::new(false),
         });
         shared.monitor.set_device(shared.settings.lock().audio.monitor_device.clone());
         let mut threads = Vec::new();
         let s = Arc::clone(&shared);
-        threads.push(std::thread::Builder::new().name("compositor".into()).spawn(move || compositor(s, gpu)).unwrap());
+        threads.push(std::thread::Builder::new().name("compositor".into()).spawn(move || compositor(s)).unwrap());
         let s = Arc::clone(&shared);
         threads.push(std::thread::Builder::new().name("mixer".into()).spawn(move || mixer(s)).unwrap());
         let s = Arc::clone(&shared);
@@ -215,21 +243,54 @@ fn gpu_layers(layers: &[Layer]) -> Vec<GpuLayer<'_>> {
     layers.iter().map(|l| GpuLayer { source: l.source, image: &l.image, placement: l.placement }).collect()
 }
 
-fn compositor(s: Arc<Shared>, gpu: Option<Gpu>) {
-    let mut gpu = match gpu {
-        Some(_) if std::env::var_os("LB_CPU_COMPOSITOR").is_some() => None,
-        Some(g) => match GpuCompositor::new(g) {
-            Ok(c) => Some(c),
-            Err(e) => {
-                log::warn!("{e}; compositing on the CPU");
-                None
-            }
-        },
-        None => None,
-    };
-    let name = gpu.as_ref().map(|c| format!("GPU · {}", c.gpu().name)).unwrap_or_else(|| "CPU".into());
-    log::info!("compositor: {name}");
-    *s.compositor_name.lock() = name;
+/// The GPU compositor for the newest device in [`Shared::gpu`]: made when one arrives, dropped
+/// when it is lost.
+struct GpuSlot {
+    current: Option<GpuCompositor>,
+    disabled: bool,
+}
+
+impl GpuSlot {
+    fn update(&mut self, s: &Shared) {
+        if s.gpu_release.swap(false, Ordering::Relaxed) || self.current.as_ref().is_some_and(|c| c.gpu().is_lost()) {
+            self.drop_lost(s);
+        }
+        if self.disabled {
+            return;
+        }
+        let Some(gpu) = s.gpu.lock().take() else { return };
+        self.current = None;
+        match GpuCompositor::new(gpu) {
+            Ok(c) => self.current = Some(c),
+            Err(e) => log::warn!("{e}; compositing on the CPU"),
+        }
+        self.announce(s);
+    }
+
+    /// The device went away: everything made on it must go before Rune can make another.
+    fn drop_lost(&mut self, s: &Shared) {
+        if self.current.is_none() {
+            return;
+        }
+        log::warn!("the GPU was lost; compositing on the CPU until it is back");
+        self.current = None;
+        self.announce(s);
+    }
+
+    fn announce(&self, s: &Shared) {
+        if self.current.is_none() {
+            *s.program_gpu.lock() = None;
+        }
+        s.gpu_held.store(self.current.is_some(), Ordering::Release);
+        let name = self.current.as_ref().map(|c| format!("GPU · {}", c.gpu().name)).unwrap_or_else(|| "CPU".into());
+        log::info!("compositor: {name}");
+        *s.compositor_name.lock() = name;
+    }
+}
+
+fn compositor(s: Arc<Shared>) {
+    let mut gpu = GpuSlot { current: None, disabled: std::env::var_os("LB_CPU_COMPOSITOR").is_some() };
+    *s.compositor_name.lock() = "CPU".into();
     let mut fps = s.settings.lock().video.fps.max(1);
     let mut tick = (s.epoch.elapsed().as_secs_f64() * fps as f64).ceil() as u64;
     let mut rate_window = (Instant::now(), 0u32);
@@ -282,10 +343,16 @@ fn compositor(s: Arc<Shared>, gpu: Option<Gpu>) {
             // Encoder still busy with the previous frames.
             s.taps.skipped_frames.fetch_add(1, Ordering::Relaxed);
         };
-        if let Some(gc) = gpu.as_mut() {
+        gpu.update(&s);
+        let on_gpu = gpu.current.as_mut().and_then(|gc| {
             let now_g = gpu_layers(&layers_now);
             let from_g = layers_from.as_deref().map(gpu_layers);
-            let out = gc.render(&now_g, from_g.as_deref().map(|f| (f, smoothstep(mix))), w, h, tap.is_some().then_some(tick));
+            gc.render(&now_g, from_g.as_deref().map(|f| (f, smoothstep(mix))), w, h, tap.is_some().then_some(tick))
+        });
+        if on_gpu.is_none() && gpu.current.is_some() {
+            gpu.drop_lost(&s);
+        }
+        if let (Some(gc), Some(out)) = (gpu.current.as_ref(), on_gpu) {
             if layers_from.is_none() && s.transition.lock().is_some_and(|t| t.start.elapsed() >= t.duration) {
                 *s.transition.lock() = None;
             }
@@ -297,6 +364,7 @@ fn compositor(s: Arc<Shared>, gpu: Option<Gpu>) {
                 let mut p = s.program_gpu.lock();
                 if p.as_ref().map(|p| p.generation) != gc.program_texture().map(|t| t.generation) {
                     *p = gc.program_texture();
+                    *s.program.lock() = None;
                 }
             }
             s.program_seq.fetch_add(1, Ordering::Relaxed);
@@ -333,8 +401,8 @@ fn compositor(s: Arc<Shared>, gpu: Option<Gpu>) {
             }
         }
         if !s.ui_paced.load(Ordering::Relaxed) {
-            if let Some(ctx) = s.repaint.lock().as_ref() {
-                ctx.request_repaint();
+            if let Some(wake) = s.repaint.lock().as_ref() {
+                wake();
             }
         }
         rate_window.1 += 1;
@@ -342,7 +410,7 @@ fn compositor(s: Arc<Shared>, gpu: Option<Gpu>) {
         if el >= Duration::from_secs(1) {
             s.stats.fps.set(rate_window.1 as f32 / el.as_secs_f32());
             if perf {
-                let up = gpu.as_mut().map(|g| std::mem::take(&mut g.uploaded_bytes)).unwrap_or(0);
+                let up = gpu.current.as_mut().map(|g| std::mem::take(&mut g.uploaded_bytes)).unwrap_or(0);
                 log::info!(
                     "compositor: {:.1} fps, worst render {worst_render:.2} ms, worst start lateness {worst_late:.2} ms, {w}x{h}, uploads {:.1} MB/s",
                     rate_window.1 as f32 / el.as_secs_f32(),

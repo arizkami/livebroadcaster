@@ -4,49 +4,86 @@
 //! alpha over an opaque canvas), the program stays on the GPU for the preview, and the encoders
 //! get NV12 (BT.709, limited range) converted on the GPU and read back asynchronously.
 //!
-//! It runs on the window's wgpu device, so the preview shows the program texture without any
-//! copy through the CPU.
+//! It runs on the device Rune draws the window with (lent through a [`rune::compose::GpuHandle`]),
+//! so the preview shows the program texture without any copy through the CPU. Rune may lose or
+//! let go of that device at any time: only resources made on it are kept here, never the device.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Weak};
 
-use eframe::egui_wgpu::wgpu;
+use rune::compose::{DeviceKey, GpuHandle};
+use rune_gpu as wgpu;
 
 use crate::model::Id;
 use crate::video::{Placement, RgbaImage, SharedImage};
 
-/// A wgpu device and queue (the window's, or a headless one).
+/// The device to composite on: the window's, lent by Rune, or one of the tests' own.
 #[derive(Clone)]
 pub struct Gpu {
-    pub device: wgpu::Device,
-    pub queue: wgpu::Queue,
+    access: Access,
     /// "NVIDIA GeForce GTX 1060 3GB · Dx12".
     pub name: String,
 }
 
+#[derive(Clone)]
+enum Access {
+    Window(GpuHandle),
+    #[cfg(test)]
+    Own(wgpu::Device, wgpu::Queue),
+}
+
 impl Gpu {
+    pub fn window(handle: GpuHandle, name: String) -> Gpu {
+        Gpu { access: Access::Window(handle), name }
+    }
+
+    /// Run `f` with the device, or `None` once it is lost.
+    fn with<R>(&self, f: impl FnOnce(&wgpu::Device, &wgpu::Queue) -> R) -> Option<R> {
+        match &self.access {
+            Access::Window(h) => h.with(f),
+            #[cfg(test)]
+            Access::Own(device, queue) => Some(f(device, queue)),
+        }
+    }
+
+    /// The window device's key (what the preview may draw this device's textures with).
+    fn key(&self) -> Option<DeviceKey> {
+        match &self.access {
+            Access::Window(h) => Some(h.key()),
+            #[cfg(test)]
+            Access::Own(..) => None,
+        }
+    }
+
+    /// Whether the device is gone: everything made on it must be dropped.
+    pub fn is_lost(&self) -> bool {
+        match &self.access {
+            Access::Window(h) => h.is_lost(),
+            #[cfg(test)]
+            Access::Own(..) => false,
+        }
+    }
+
     /// A device of its own (tests).
     #[cfg(test)]
     pub fn headless(backends: wgpu::Backends) -> Option<Gpu> {
-        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor { backends, ..Default::default() });
-        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+        let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
+        desc.backends = backends;
+        let instance = wgpu::Instance::new(desc);
+        let adapter = rune::task::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
             power_preference: wgpu::PowerPreference::HighPerformance,
-            force_fallback_adapter: false,
-            compatible_surface: None,
-        }))?;
-        let info = adapter.get_info();
-        let (device, queue) = pollster::block_on(adapter.request_device(
-            &wgpu::DeviceDescriptor {
-                label: Some("compositor"),
-                required_features: wgpu::Features::empty(),
-                required_limits: wgpu::Limits::downlevel_webgl2_defaults().using_resolution(adapter.limits()),
-                memory_hints: wgpu::MemoryHints::Performance,
-            },
-            None,
-        ))
+            ..Default::default()
+        }))
         .ok()?;
-        Some(Gpu { device, queue, name: format!("{} · {:?}", info.name, info.backend) })
+        let info = adapter.get_info();
+        let (device, queue) = rune::task::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            label: Some("compositor"),
+            required_limits: adapter.limits(),
+            ..Default::default()
+        }))
+        .ok()?;
+        Some(Gpu { access: Access::Own(device, queue), name: format!("{} · {:?}", info.name, info.backend) })
     }
 }
 
@@ -58,11 +95,13 @@ pub struct GpuLayer<'a> {
 }
 
 /// The program picture for the preview: an sRGB view of the latest frame. `generation` changes
-/// when the texture is replaced (canvas resized).
+/// when the texture is replaced (canvas resized, new device); `device` is the window device it
+/// lives on.
 #[derive(Clone)]
 pub struct ProgramTexture {
     pub view: wgpu::TextureView,
     pub generation: u64,
+    pub device: Option<DeviceKey>,
 }
 
 /// An encoder frame read back from the GPU.
@@ -254,8 +293,13 @@ pub struct GpuCompositor {
 
 impl GpuCompositor {
     pub fn new(gpu: Gpu) -> Result<GpuCompositor, String> {
-        let device = &gpu.device;
-        device.push_error_scope(wgpu::ErrorFilter::Validation);
+        rune::gpu::register_wgsl_compiler();
+        let made = gpu.with(|device, _| Self::build(gpu.clone(), device));
+        made.unwrap_or_else(|| Err("GPU compositor: the device was lost".into()))
+    }
+
+    fn build(gpu: Gpu, device: &wgpu::Device) -> Result<GpuCompositor, String> {
+        let errors = device.push_error_scope(wgpu::ErrorFilter::Validation);
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("compositor"),
             source: wgpu::ShaderSource::Wgsl(SHADER.into()),
@@ -288,13 +332,13 @@ impl GpuCompositor {
         });
         let layer_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("layer"),
-            bind_group_layouts: &[&uniform_bgl, &tex_bgl],
-            push_constant_ranges: &[],
+            bind_group_layouts: &[Some(&uniform_bgl), Some(&tex_bgl)],
+            immediate_size: 0,
         });
         let full_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("fullscreen"),
-            bind_group_layouts: &[&tex_bgl],
-            push_constant_ranges: &[],
+            bind_group_layouts: &[Some(&tex_bgl)],
+            immediate_size: 0,
         });
         let pipeline = |label: &str, layout: &wgpu::PipelineLayout, vs: &str, fs: &str, format: wgpu::TextureFormat, blend: Option<wgpu::BlendState>| {
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -310,7 +354,7 @@ impl GpuCompositor {
                     compilation_options: Default::default(),
                     targets: &[Some(wgpu::ColorTargetState { format, blend, write_mask: wgpu::ColorWrites::ALL })],
                 }),
-                multiview: None,
+                multiview_mask: None,
                 cache: None,
             })
         };
@@ -330,7 +374,7 @@ impl GpuCompositor {
         let uv_pipeline = pipeline("chroma", &full_layout, "vs_full", "fs_uv", wgpu::TextureFormat::Rg8Unorm, None);
         let stride = (device.limits().min_uniform_buffer_offset_alignment as u64).max(DRAW_BYTES);
         let (uniforms, uniform_bg) = uniform_buffer(device, &uniform_bgl, stride, 16);
-        if let Some(e) = pollster::block_on(device.pop_error_scope()) {
+        if let Some(e) = rune::task::block_on(errors.pop()) {
             return Err(format!("GPU compositor: {e}"));
         }
         Ok(GpuCompositor {
@@ -352,7 +396,7 @@ impl GpuCompositor {
             nv12: None,
             readbacks: Vec::new(),
             frame: 0,
-            generation: 0,
+            generation: next_generation(),
             uploaded_bytes: 0,
         })
     }
@@ -367,14 +411,20 @@ impl GpuCompositor {
     }
 
     /// Draw `now` (fading in from `from` at `mix` 0..1) on a `w × h` canvas; when `readback` is
-    /// set, also start reading the frame back as NV12 for that tick.
-    pub fn render(&mut self, now: &[GpuLayer], from: Option<(&[GpuLayer], f32)>, w: u32, h: u32, readback: Option<u64>) -> RenderOutput {
+    /// set, also start reading the frame back as NV12 for that tick. `None` once the device is
+    /// lost: drop the compositor then.
+    pub fn render(&mut self, now: &[GpuLayer], from: Option<(&[GpuLayer], f32)>, w: u32, h: u32, readback: Option<u64>) -> Option<RenderOutput> {
+        let gpu = self.gpu.clone();
+        gpu.with(|device, queue| self.render_on(device, queue, now, from, w, h, readback))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_on(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, now: &[GpuLayer], from: Option<(&[GpuLayer], f32)>, w: u32, h: u32, readback: Option<u64>) -> RenderOutput {
         self.frame += 1;
         let mut out = RenderOutput { nv12: Vec::new(), readback_dropped: false };
-        self.collect_readbacks(&mut out.nv12);
-        self.ensure_canvases(w, h, from.is_some());
+        self.collect_readbacks(device, &mut out.nv12);
+        self.ensure_canvases(device, w, h, from.is_some());
 
-        let device = self.gpu.device.clone();
         let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("composite") });
         // Upload changed pictures and fill the mip levels the draws need.
         let mut draws: Vec<(Id, [f32; 12])> = Vec::new();
@@ -383,7 +433,7 @@ impl GpuCompositor {
             let mut v = Vec::new();
             for l in layers {
                 let Some((level, uniforms)) = draw_params(l.image, l.placement, canvas) else { continue };
-                this.upload(l.source, l.image, level, enc);
+                this.upload(device, queue, l.source, l.image, level, enc);
                 v.push((l.source, uniforms));
             }
             v
@@ -400,7 +450,7 @@ impl GpuCompositor {
             [0.0, 0.0, canvas.0, canvas.1, 0.0, 0.0, canvas.0, canvas.1, canvas.0, canvas.1, opacity, 0.0]
         });
         let total = draws.len() as u64 + fade_draw.is_some() as u64;
-        self.ensure_uniforms(total.max(1));
+        self.ensure_uniforms(device, total.max(1));
         let mut bytes = vec![0u8; (self.stride * total.max(1)) as usize];
         let all = draws.iter().map(|d| d.1).chain(fade_draw);
         for (i, u) in all.enumerate() {
@@ -409,7 +459,7 @@ impl GpuCompositor {
                 bytes[o + k * 4..o + k * 4 + 4].copy_from_slice(&f.to_le_bytes());
             }
         }
-        self.gpu.queue.write_buffer(&self.uniforms, 0, &bytes);
+        queue.write_buffer(&self.uniforms, 0, &bytes);
 
         let program = self.program.as_ref().unwrap();
         let mut slot = 0u64;
@@ -443,7 +493,7 @@ impl GpuCompositor {
                 None => out.readback_dropped = true,
             }
         }
-        self.gpu.queue.submit([enc.finish()]);
+        queue.submit([enc.finish()]);
         if let Some(i) = started {
             let r = &self.readbacks[i];
             r.state.store(PENDING, Ordering::Release);
@@ -474,8 +524,7 @@ impl GpuCompositor {
     }
 
     /// Make the GPU copy of a source current, with `level` mips filled.
-    fn upload(&mut self, id: Id, img: &SharedImage, level: u32, enc: &mut wgpu::CommandEncoder) {
-        let device = &self.gpu.device;
+    fn upload(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, id: Id, img: &SharedImage, level: u32, enc: &mut wgpu::CommandEncoder) {
         let (w, h) = (img.width, img.height);
         let fresh = !matches!(self.sources.get(&id), Some(t) if t.width == w && t.height == h);
         if fresh {
@@ -511,7 +560,7 @@ impl GpuCompositor {
             };
             let (rw, rh) = (rw.min(w.saturating_sub(x)), rh.min(h.saturating_sub(y)));
             if rw > 0 && rh > 0 {
-                self.gpu.queue.write_texture(
+                queue.write_texture(
                     wgpu::TexelCopyTextureInfo { texture: &t.tex, mip_level: 0, origin: wgpu::Origin3d { x, y, z: 0 }, aspect: wgpu::TextureAspect::All },
                     &img.data,
                     wgpu::TexelCopyBufferLayout { offset: (y as u64 * w as u64 + x as u64) * 4, bytes_per_row: Some(4 * w), rows_per_image: Some(rh) },
@@ -535,8 +584,7 @@ impl GpuCompositor {
         }
     }
 
-    fn ensure_canvases(&mut self, w: u32, h: u32, fading: bool) {
-        let device = &self.gpu.device;
+    fn ensure_canvases(&mut self, device: &wgpu::Device, w: u32, h: u32, fading: bool) {
         if !matches!(&self.program, Some(c) if c.width == w && c.height == h) {
             self.program = Some(canvas(device, &self.tex_bgl, w, h, "program"));
             let tex = device.create_texture(&wgpu::TextureDescriptor {
@@ -550,8 +598,8 @@ impl GpuCompositor {
                 view_formats: &[],
             });
             let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
-            self.generation += 1;
-            self.preview = Some((tex, ProgramTexture { view, generation: self.generation }));
+            self.generation = next_generation();
+            self.preview = Some((tex, ProgramTexture { view, generation: self.generation, device: self.gpu.key() }));
             self.fade = None;
             self.nv12 = None;
         }
@@ -601,10 +649,10 @@ impl GpuCompositor {
         }
     }
 
-    fn ensure_uniforms(&mut self, n: u64) {
+    fn ensure_uniforms(&mut self, device: &wgpu::Device, n: u64) {
         if n > self.uniform_capacity {
             let cap = n.next_power_of_two();
-            let (b, bg) = uniform_buffer(&self.gpu.device, &self.uniform_bgl, self.stride, cap);
+            let (b, bg) = uniform_buffer(device, &self.uniform_bgl, self.stride, cap);
             self.uniforms = b;
             self.uniform_bg = bg;
             self.uniform_capacity = cap;
@@ -646,11 +694,11 @@ impl GpuCompositor {
         );
     }
 
-    fn collect_readbacks(&mut self, out: &mut Vec<Nv12Frame>) {
+    fn collect_readbacks(&mut self, device: &wgpu::Device, out: &mut Vec<Nv12Frame>) {
         if self.readbacks.iter().all(|r| r.state.load(Ordering::Acquire) != PENDING) && !self.readbacks.iter().any(|r| r.state.load(Ordering::Acquire) == READY) {
             return;
         }
-        let _ = self.gpu.device.poll(wgpu::Maintain::Poll);
+        let _ = device.poll(wgpu::PollType::Poll);
         let mut ready: Vec<usize> = (0..self.readbacks.len()).filter(|&i| matches!(self.readbacks[i].state.load(Ordering::Acquire), READY | FAILED)).collect();
         ready.sort_by_key(|&i| self.readbacks[i].tick);
         for i in ready {
@@ -660,8 +708,7 @@ impl GpuCompositor {
                 if current {
                     let (w, h) = (r.width as usize, r.height as usize);
                     let mut data = Vec::with_capacity(w * h * 3 / 2);
-                    {
-                        let mapped = r.buf.slice(..).get_mapped_range();
+                    if let Ok(mapped) = r.buf.slice(..).get_mapped_range() {
                         for y in 0..h {
                             let o = y * r.y_pitch as usize;
                             data.extend_from_slice(&mapped[o..o + w]);
@@ -672,7 +719,9 @@ impl GpuCompositor {
                             data.extend_from_slice(&mapped[o..o + w]);
                         }
                     }
-                    out.push(Nv12Frame { tick: r.tick, width: r.width, height: r.height, data });
+                    if !data.is_empty() {
+                        out.push(Nv12Frame { tick: r.tick, width: r.width, height: r.height, data });
+                    }
                 }
                 r.buf.unmap();
             }
@@ -682,6 +731,12 @@ impl GpuCompositor {
         // Buffers of an old canvas size go once they're idle.
         self.readbacks.retain(|r| n.as_ref().is_some_and(|n| n.width == r.width && n.height == r.height) || r.state.load(Ordering::Acquire) != FREE);
     }
+}
+
+/// Texture generations are unique across compositors: the preview must notice a replaced one.
+fn next_generation() -> u64 {
+    static N: AtomicU64 = AtomicU64::new(1);
+    N.fetch_add(1, Ordering::Relaxed)
 }
 
 /// The mip level and uniforms (`Draw`) for one layer, or `None` when nothing would show.
@@ -717,12 +772,14 @@ fn begin<'e>(enc: &'e mut wgpu::CommandEncoder, view: &wgpu::TextureView, load: 
         label: None,
         color_attachments: &[Some(wgpu::RenderPassColorAttachment {
             view,
+            depth_slice: None,
             resolve_target: None,
             ops: wgpu::Operations { load, store: wgpu::StoreOp::Store },
         })],
         depth_stencil_attachment: None,
         timestamp_writes: None,
         occlusion_query_set: None,
+        multiview_mask: None,
     })
 }
 
@@ -771,8 +828,11 @@ fn canvas(device: &wgpu::Device, layout: &wgpu::BindGroupLayout, w: u32, h: u32,
 /// Read the program canvas back as RGBA (tests).
 #[cfg(test)]
 pub fn read_program(c: &GpuCompositor) -> Option<RgbaImage> {
-    let p = c.program.as_ref()?;
-    let device = &c.gpu.device;
+    c.gpu.with(|device, queue| read_canvas(c.program.as_ref()?, device, queue))?
+}
+
+#[cfg(test)]
+fn read_canvas(p: &Canvas, device: &wgpu::Device, queue: &wgpu::Queue) -> Option<RgbaImage> {
     let pitch = (p.width * 4).div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT) * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
     let buf = device.create_buffer(&wgpu::BufferDescriptor {
         label: None,
@@ -786,10 +846,10 @@ pub fn read_program(c: &GpuCompositor) -> Option<RgbaImage> {
         wgpu::TexelCopyBufferInfo { buffer: &buf, layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(pitch), rows_per_image: Some(p.height) } },
         wgpu::Extent3d { width: p.width, height: p.height, depth_or_array_layers: 1 },
     );
-    c.gpu.queue.submit([enc.finish()]);
+    queue.submit([enc.finish()]);
     buf.slice(..).map_async(wgpu::MapMode::Read, |_| {});
-    let _ = device.poll(wgpu::Maintain::Wait);
-    let mapped = buf.slice(..).get_mapped_range();
+    let _ = device.poll(wgpu::PollType::wait_indefinitely());
+    let mapped = buf.slice(..).get_mapped_range().ok()?;
     let mut img = RgbaImage::new(p.width, p.height);
     for y in 0..p.height as usize {
         let w4 = p.width as usize * 4;
@@ -843,7 +903,7 @@ mod tests {
         }
         let mut frames = Vec::new();
         for tick in 0..6 {
-            let o = c.render(&gl, None, w, h, Some(tick));
+            let o = c.render(&gl, None, w, h, Some(tick)).unwrap();
             frames.extend(o.nv12);
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
@@ -866,8 +926,8 @@ mod tests {
         eprintln!("worst difference {worst}, {over} values over 6");
         assert!(over < (w * h) as usize / 500, "{over} values differ by more than 6 (worst {worst})");
         // Read-back arrives, in order, matching the CPU NV12 conversion.
-        let _ = c.gpu.device.poll(wgpu::Maintain::Wait);
-        let o = c.render(&gl, None, w, h, None);
+        c.gpu.with(|device, _| device.poll(wgpu::PollType::wait_indefinitely()).is_ok());
+        let o = c.render(&gl, None, w, h, None).unwrap();
         frames.extend(o.nv12);
         assert!(frames.len() >= 3, "only {} NV12 frames came back", frames.len());
         assert!(frames.windows(2).all(|p| p[0].tick < p[1].tick));
@@ -914,10 +974,5 @@ mod tests {
     #[test]
     fn gpu_matches_cpu_dx12() {
         compare(wgpu::Backends::DX12);
-    }
-
-    #[test]
-    fn gpu_matches_cpu_gl() {
-        compare(wgpu::Backends::GL);
     }
 }

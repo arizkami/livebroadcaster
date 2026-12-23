@@ -62,7 +62,7 @@ fn wait_idle(engine: &mut Engine) {
 }
 
 fn headless_gpu() -> Option<crate::gpu_compositor::Gpu> {
-    crate::gpu_compositor::Gpu::headless(eframe::egui_wgpu::wgpu::Backends::PRIMARY)
+    crate::gpu_compositor::Gpu::headless(rune_gpu::Backends::PRIMARY)
 }
 
 /// The encoders this machine has: software always, plus each GPU encoder found.

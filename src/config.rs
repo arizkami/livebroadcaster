@@ -4,7 +4,7 @@
 use std::path::PathBuf;
 
 use serde::de::DeserializeOwned;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::model::{SceneCollection, Settings};
 
@@ -57,4 +57,53 @@ pub fn load_settings() -> Settings {
 
 pub fn save_settings(s: &Settings) -> Result<(), String> {
     save("settings.json", s)
+}
+
+/// Where the window was, to open it there again.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Placement {
+    position: (i32, i32),
+    content_position: (i32, i32),
+    content_size: (u32, u32),
+    scale: f64,
+    maximized: bool,
+    /// Position and size to go back to from maximized.
+    restore: Option<((i32, i32), (u32, u32))>,
+}
+
+impl Placement {
+    pub fn of(p: &rune::WindowPlacement) -> Placement {
+        Placement {
+            position: p.position,
+            content_position: p.content_position,
+            content_size: p.content_size,
+            scale: p.scale,
+            maximized: p.maximized,
+            restore: p.restore,
+        }
+    }
+}
+
+impl From<Placement> for rune::WindowPlacement {
+    fn from(p: Placement) -> Self {
+        rune::WindowPlacement {
+            position: p.position,
+            content_position: p.content_position,
+            content_size: p.content_size,
+            scale: p.scale,
+            maximized: p.maximized,
+            restore: p.restore,
+            ..Default::default()
+        }
+    }
+}
+
+pub fn load_placement() -> Option<Placement> {
+    load("window.json")
+}
+
+pub fn save_placement(p: &Placement) {
+    if let Err(e) = save("window.json", p) {
+        log::warn!("window.json: {e}");
+    }
 }

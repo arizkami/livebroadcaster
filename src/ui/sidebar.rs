@@ -1,138 +1,106 @@
 //! Left sidebar: Scenes (switch, rename inline, reorder) and Layers (the current scene's
 //! items, top of the stack first, with visibility / lock toggles and an add menu).
 
-use eframe::egui::{self, vec2};
-use sphere_ui::{self as sui, Icon};
+use rune::{col, icon, row, El, PointerPress, ScrollSpec, TextEdit, Tx};
+use rune_kit::shell::{SidebarRow, SidebarSection};
+use rune_kit::{ButtonVariant, IconButtonVariant, Menu, MenuItem, Placement};
 
-use super::preview::ItemAction;
-use super::{Rename, RenameTarget, StudioApp};
-use crate::model::{Id, SourceKind};
+use super::fields::{self, empty, menu, tool, Ui};
+use super::stage::ItemAction;
+use super::{icons, Context, Studio};
+use crate::model::{Id, SceneItem, SourceKind};
 
-impl StudioApp {
-    pub(crate) fn left_sidebar(&mut self, ui: &mut egui::Ui) {
-        let h = ui.available_height();
-        let scenes_h = (h * 0.38).clamp(150.0, 320.0);
-        ui.allocate_ui(vec2(ui.available_width(), scenes_h), |ui| self.scenes_panel(ui));
-        ui.add_space(sui::space::BASE);
-        ui.allocate_ui(vec2(ui.available_width(), ui.available_height()), |ui| self.layers_panel(ui));
+impl Studio {
+    pub(super) fn left_sidebar(&self, u: &mut Ui) -> El {
+        let scenes = self.scenes_panel(u);
+        let layers = self.layers_panel(u);
+        col().w_full().h_full().min_h(0.0).children([scenes, layers])
     }
 
-    fn scenes_panel(&mut self, ui: &mut egui::Ui) {
+    fn scenes_panel(&self, u: &Ui) -> El {
+        let k = u.k;
         let count = self.col.scenes.len();
-        let mut add = false;
-        let mut dup = None;
-        let mut remove = None;
-        let mut rename = None;
-        let mut switch = None;
-        let mut moves: Option<(usize, isize)> = None;
-        let cur = self.col.current_scene;
-        let cur_idx = self.col.scenes.iter().position(|s| s.id == cur).unwrap_or(0);
-        let scenes: Vec<(Id, String, usize)> = self.col.scenes.iter().map(|s| (s.id, s.name.clone(), s.items.len())).collect();
-        let mut start_rename: Option<(Id, String)> = None;
-        sui::Panel::new(tr!("Scenes")).icon(Icon::Clapperboard).subtitle(count.to_string()).fill_height(true).show(
-            ui,
-            |ui| {
-                if ui.add(sui::IconButton::new(Icon::Plus).tooltip(tr!("New scene"))).clicked() {
-                    add = true;
-                }
-                if ui.add(sui::IconButton::new(Icon::ChevronDown).tooltip(tr!("Move down")).enabled(cur_idx + 1 < count)).clicked() {
-                    moves = Some((cur_idx, 1));
-                }
-                if ui.add(sui::IconButton::new(Icon::ChevronUp).tooltip(tr!("Move up")).enabled(cur_idx > 0)).clicked() {
-                    moves = Some((cur_idx, -1));
-                }
-            },
-            |ui| {
-                egui::ScrollArea::vertical().id_salt("scenes").auto_shrink([false, false]).show(ui, |ui| {
-                    ui.spacing_mut().item_spacing.y = sui::space::HAIR;
-                    for (id, name, n_items) in &scenes {
-                        let id = *id;
-                        let editing = self.rename.as_ref().is_some_and(|r| r.target == RenameTarget::Scene(id));
-                        if editing {
-                            let r = self.rename.as_mut().unwrap();
-                            let resp = ui.add(egui::TextEdit::singleline(&mut r.text).desired_width(f32::INFINITY));
-                            if r.focus {
-                                resp.request_focus();
-                                r.focus = false;
-                            }
-                            if resp.lost_focus() {
-                                rename = Some((id, ui.input(|i| !i.key_pressed(egui::Key::Escape))));
-                            }
-                            continue;
-                        }
-                        let on = id == cur;
-                        let row = sui::ListRow::new(name)
-                            .icon(if on { Icon::MonitorPlay } else { Icon::SquareStack })
-                            .selected(on)
-                            .meta(format!("{n_items}"))
-                            .show(ui, |ui| {
-                                if !on {
-                                    ui.add_space(1.0);
-                                }
-                            });
-                        if row.clicked() {
-                            switch = Some(id);
-                        }
-                        if row.double_clicked() {
-                            start_rename = Some((id, name.clone()));
-                        }
-                        row.context_menu(|ui| {
-                            if sui::menu_item(ui, Some(Icon::Pencil), tr!("Rename"), None).clicked() {
-                                start_rename = Some((id, name.clone()));
-                                ui.close_menu();
-                            }
-                            if sui::menu_item(ui, Some(Icon::CopyPlus), tr!("Duplicate"), None).clicked() {
-                                dup = Some(id);
-                                ui.close_menu();
-                            }
-                            ui.separator();
-                            let p = sui::palette();
-                            if sui::menu_item_colored(ui, Some(Icon::Trash2), tr!("Remove"), None, Some(p.status_error), count > 1).clicked() {
-                                remove = Some(id);
-                                ui.close_menu();
-                            }
-                        });
-                    }
-                });
-            },
-        );
-        if add {
-            let id = self.col.add_scene(tr!("Scene"));
+        let current = self.col.scenes.iter().position(|s| s.id == self.col.current_scene).unwrap_or(0);
+        let actions = row().gap(2.0).children([
+            tool(&icons::CHEVRON_UP, tr!("Move up")).disabled(current == 0).on_press(move |s: &mut Studio| s.move_scene(current, current - 1)).build(k).key("scene-up"),
+            tool(&icons::CHEVRON_DOWN, tr!("Move down")).disabled(current + 1 >= count).on_press(move |s: &mut Studio| s.move_scene(current, current + 1)).build(k).key("scene-down"),
+            tool(&icons::PLUS, tr!("New scene")).on_press(|s: &mut Studio| s.new_scene()).build(k).key("scene-add"),
+        ]);
+        let rows = self.col.scenes.iter().enumerate().map(|(i, scene)| {
+            let id = scene.id;
+            let on = id == self.col.current_scene;
+            let name = scene.name.clone();
+            let mut r = SidebarRow::new(&scene.name)
+                .icon(if on { &icons::MONITOR_PLAY } else { &icons::SQUARE_STACK })
+                .detail(scene.items.len().to_string())
+                .selected(on)
+                .on_select(move |s: &mut Studio, _| s.switch_scene(id))
+                .on_double_click(move |s: &mut Studio, _| s.start_rename(id, &name));
+            if let Some((_, edit)) = self.rename.as_ref().filter(|(at, _)| *at == id) {
+                r = r.renaming(
+                    edit,
+                    |s: &mut Studio| &mut s.rename.get_or_insert_with(|| (0, TextEdit::new(""))).1,
+                    |s: &mut Studio, _| s.commit_rename(),
+                    |s: &mut Studio, _| s.rename = None,
+                );
+            } else {
+                r = r.reorder(&self.scene_order, i, count, |s: &mut Studio| &mut s.scene_order, |s: &mut Studio, from, to| s.move_scene(from, to));
+            }
+            r.build(k).key(format!("scene-{id}")).on_secondary_press(move |s: &mut Studio, at: PointerPress, _: &mut Tx| {
+                s.context = Some(Context::Scene(id, at));
+            })
+        });
+        let section = SidebarSection::new(tr!("Scenes")).count(count).action(actions).rows(rows).build(k);
+        col().key("scenes").w_full().h_frac(0.38).min_h(150.0).px(6.0).child(col().w_full().h_full().min_h(0.0).scroll(ScrollSpec::default()).child(section))
+    }
+
+    /// Fill `menu` with what can be done to a scene.
+    pub(super) fn scene_menu(&self, menu: Menu, id: Id) -> Menu {
+        let name = self.col.scene(id).map(|s| s.name.clone()).unwrap_or_default();
+        menu.label(tr!("Scenes"))
+            .item(MenuItem::new(tr!("Rename")).icon(&icons::PENCIL).on_select(move |s: &mut Studio| s.start_rename(id, &name)))
+            .item(MenuItem::new(tr!("Duplicate")).icon(&icons::COPY_PLUS).on_select(move |s: &mut Studio| s.duplicate_scene(id)))
+            .separator()
+            .item(MenuItem::new(tr!("Remove")).icon(&icons::TRASH_2).danger(true).disabled(self.col.scenes.len() <= 1).on_select(move |s: &mut Studio| s.remove_scene(id)))
+    }
+
+    pub(super) fn new_scene(&mut self) {
+        let id = self.col.add_scene(tr!("Scene"));
+        self.col.current_scene = id;
+        self.select_item(None);
+    }
+
+    fn switch_scene(&mut self, id: Id) {
+        if id != self.col.current_scene {
             self.col.current_scene = id;
             self.select_item(None);
         }
-        if let Some((i, d)) = moves {
-            let j = (i as isize + d) as usize;
-            if j < self.col.scenes.len() {
-                self.col.scenes.swap(i, j);
-            }
+    }
+
+    fn move_scene(&mut self, from: usize, to: usize) {
+        if from < self.col.scenes.len() && to < self.col.scenes.len() {
+            let scene = self.col.scenes.remove(from);
+            self.col.scenes.insert(to, scene);
         }
-        if let Some(id) = switch {
-            if id != self.col.current_scene {
-                self.col.current_scene = id;
-                self.select_item(None);
-            }
+    }
+
+    fn start_rename(&mut self, id: Id, name: &str) {
+        let mut edit = TextEdit::new(name);
+        edit.set_selection(0, name.len());
+        edit.focused = true;
+        self.rename = Some((id, edit));
+    }
+
+    fn commit_rename(&mut self) {
+        let Some((id, edit)) = self.rename.take() else { return };
+        let name = edit.text.trim().to_string();
+        if name.is_empty() {
+            return;
         }
-        if let Some((id, commit)) = rename {
-            if let Some(r) = self.rename.take() {
-                let name = r.text.trim().to_string();
-                if commit && !name.is_empty() {
-                    if self.col.scenes.iter().any(|s| s.id != id && s.name == name) {
-                        self.notify(trf!("A scene named \"{name}\" already exists", name), true);
-                    } else if let Some(s) = self.col.scene_mut(id) {
-                        s.name = name;
-                    }
-                }
-            }
-        }
-        if let Some((id, name)) = start_rename {
-            self.rename = Some(Rename { target: RenameTarget::Scene(id), text: name, focus: true });
-        }
-        if let Some(id) = dup {
-            self.duplicate_scene(id);
-        }
-        if let Some(id) = remove {
-            self.remove_scene(id);
+        if self.col.scenes.iter().any(|s| s.id != id && s.name == name) {
+            self.notify(trf!("A scene named \"{name}\" already exists", name), true);
+        } else if let Some(s) = self.col.scene_mut(id) {
+            s.name = name;
         }
     }
 
@@ -168,136 +136,103 @@ impl StudioApp {
         }
     }
 
-    fn layers_panel(&mut self, ui: &mut egui::Ui) {
-        let items: Vec<_> = self.col.scene(self.col.current_scene).map(|s| s.items.clone()).unwrap_or_default();
-        let rows: Vec<(crate::model::SceneItem, String, Icon, Option<String>)> = items
-            .iter()
-            .rev()
-            .filter_map(|it| {
-                let src = self.col.source(it.source)?;
-                let err = self.engine.runtime(it.source).and_then(|r| r.shared.error());
-                Some((it.clone(), src.name.clone(), src.kind.icon(), err))
+    // -- layers ---------------------------------------------------------------------------------
+
+    fn layers_panel(&self, u: &mut Ui) -> El {
+        let k = u.k;
+        let items: &[SceneItem] = self.col.scene(self.col.current_scene).map(|s| s.items.as_slice()).unwrap_or_default();
+        let selected = self.selected_item;
+        let remove = tool(&icons::TRASH_2, tr!("Remove layer"))
+            .variant(IconButtonVariant::GhostDanger)
+            .disabled(selected.is_none())
+            .on_press(move |s: &mut Studio| {
+                if let Some(id) = selected {
+                    s.item_action(id, ItemAction::Remove);
+                }
             })
-            .collect();
-        let in_scene: std::collections::HashSet<Id> = items.iter().map(|i| i.source).collect();
-        let existing: Vec<(Id, String, Icon)> = self
-            .col
-            .sources
-            .iter()
-            .filter(|s| !in_scene.contains(&s.id) && !self.col.global_audio.contains(&s.id))
-            .map(|s| (s.id, s.name.clone(), s.kind.icon()))
-            .collect();
-        let mut add_kind: Option<SourceKind> = None;
-        let mut add_existing: Option<Id> = None;
-        let mut hdr_remove: Option<Id> = None;
-        let mut hdr_kind: Option<SourceKind> = None;
-        let mut actions: Vec<(Id, ItemAction)> = Vec::new();
-        let sel = self.selected_item;
-        sui::Panel::new(tr!("Layers")).icon(Icon::Layers).subtitle(rows.len().to_string()).fill_height(true).show(
-            ui,
-            |ui| {
-                let p = sui::palette();
-                if ui.add(sui::IconButton::new(Icon::Trash2).tooltip(tr!("Remove layer")).enabled(sel.is_some()).color(if sel.is_some() { p.text_muted } else { p.text_disabled })).clicked() {
-                    if let Some(id) = sel {
-                        hdr_remove = Some(id);
-                    }
+            .build(k)
+            .key("layer-remove");
+        let add = self.add_layer_menu(menu(self, "add-layer").trigger(tool(&icons::PLUS, tr!("Add layer")).build(k)), items);
+        let add = add.build(k, &mut u.layer);
+        let rows: Vec<El> = items.iter().rev().filter_map(|it| self.layer_row(u, it)).collect();
+        let mut body = col().w_full().child(SidebarSection::new(tr!("Layers")).count(items.len()).action(row().gap(2.0).children([remove, add])).rows(rows).build(k));
+        if items.is_empty() {
+            let button = fields::button(tr!("Add Layer"), &icons::PLUS, ButtonVariant::Contrast).build(k);
+            let add = self.add_layer_menu(menu(self, "add-layer-empty").trigger(button).placement(Placement::Bottom), items).build(k, &mut u.layer);
+            body = body.child(empty(u, &icons::LAYERS, tr!("No layers yet"), tr!("Add a display, camera, media file, text …"))).child(row().w_full().justify_center().child(add));
+        }
+        col().key("layers").w_full().grow(1.0).min_h(0.0).px(6.0).py(6.0).border_sides([1.0, 0.0, 0.0, 0.0], k.c.border_weak).child(col().w_full().h_full().min_h(0.0).scroll(ScrollSpec::default()).child(body))
+    }
+
+    /// Every kind of source, and the sources other scenes have that this one doesn't.
+    fn add_layer_menu(&self, mut m: Menu, items: &[SceneItem]) -> Menu {
+        m = m.label(tr!("Add layer")).group_label(tr!("New source"));
+        for kind in SourceKind::templates() {
+            m = m.item(MenuItem::new(kind.type_name()).icon(kind.icon()).on_select(move |s: &mut Studio| s.add_layer(kind.clone())));
+        }
+        let existing: Vec<_> = self.col.sources.iter().filter(|s| !items.iter().any(|i| i.source == s.id) && !self.col.global_audio.contains(&s.id)).collect();
+        if !existing.is_empty() {
+            m = m.separator().group_label(tr!("Existing source"));
+        }
+        for src in existing {
+            let id = src.id;
+            m = m.item(MenuItem::new(&src.name).icon(src.kind.icon()).on_select(move |s: &mut Studio| {
+                if let Some(item) = s.col.add_item(s.col.current_scene, id) {
+                    s.select_item(Some(item));
                 }
-                let add = ui.add(sui::IconButton::new(Icon::Plus).tooltip(tr!("Add layer")));
-                sui::popover(ui, &add, egui::Id::new("add-layer"), |ui| {
-                    sui::menu_header(ui, tr!("New source"));
-                    for kind in SourceKind::templates() {
-                        if sui::menu_item(ui, Some(kind.icon()), kind.type_name(), None).clicked() {
-                            hdr_kind = Some(kind);
-                        }
-                    }
-                    if !existing.is_empty() {
-                        ui.separator();
-                        sui::menu_header(ui, tr!("Existing source"));
-                        for (id, name, icon) in &existing {
-                            if sui::menu_item(ui, Some(*icon), name, None).clicked() {
-                                add_existing = Some(*id);
-                            }
-                        }
-                    }
-                });
-            },
-            |ui| {
-                if rows.is_empty() {
-                    sui::empty_state(ui, Icon::Layers, tr!("No layers yet"), tr!("Add a display, camera, media file, text …"));
-                    ui.vertical_centered(|ui| {
-                        let b = ui.add(sui::Button::primary(tr!("Add Layer")).icon(Icon::Plus));
-                        sui::popover(ui, &b, egui::Id::new("add-layer-empty"), |ui| {
-                            for kind in SourceKind::templates() {
-                                if sui::menu_item(ui, Some(kind.icon()), kind.type_name(), None).clicked() {
-                                    add_kind = Some(kind);
-                                }
-                            }
-                        });
-                    });
-                    return;
-                }
-                egui::ScrollArea::vertical().id_salt("layers").auto_shrink([false, false]).show(ui, |ui| {
-                    ui.spacing_mut().item_spacing.y = sui::space::HAIR;
-                    let p = sui::palette();
-                    for (item, name, icon, err) in &rows {
-                        let selected = self.selected_item == Some(item.id);
-                        let mut row = sui::ListRow::new(name)
-                            .icon(if err.is_some() { Icon::TriangleAlert } else { *icon })
-                            .selected(selected)
-                            .dimmed(!item.visible)
-                            .warning(err.is_some())
-                            .show(ui, |ui| {
-                                let lock = sui::IconButton::new(if item.locked { Icon::Lock } else { Icon::LockOpen })
-                                    .size(22.0)
-                                    .tooltip(if item.locked { tr!("Unlock") } else { tr!("Lock") })
-                                    .color(if item.locked { p.status_warning } else { p.text_faint });
-                                if ui.add(lock).clicked() {
-                                    actions.push((item.id, ItemAction::ToggleLock));
-                                }
-                                let eye = sui::IconButton::new(if item.visible { Icon::Eye } else { Icon::EyeOff })
-                                    .size(22.0)
-                                    .tooltip(if item.visible { tr!("Hide") } else { tr!("Show") })
-                                    .color(if item.visible { p.text_muted } else { p.text_faint });
-                                if ui.add(eye).clicked() {
-                                    actions.push((item.id, ItemAction::ToggleVisible));
-                                }
-                            });
-                        if let Some(e) = err {
-                            row = row.on_hover_text(e.as_str());
-                        }
-                        if row.clicked() || row.secondary_clicked() {
-                            self.select_item(Some(item.id));
-                        }
-                        if row.double_clicked() {
-                            self.select_item(Some(item.id));
-                            self.open_properties(item.source);
-                        }
-                        row.context_menu(|ui| self.item_menu(ui, item.id));
-                    }
-                });
-            },
-        );
-        if let Some(id) = hdr_remove {
-            actions.push((id, ItemAction::Remove));
+            }));
         }
-        if hdr_kind.is_some() {
-            add_kind = hdr_kind;
+        m
+    }
+
+    fn add_layer(&mut self, kind: SourceKind) {
+        let source = self.col.add_source(kind.type_name(), kind);
+        if let Some(item) = self.col.add_item(self.col.current_scene, source) {
+            self.select_item(Some(item));
         }
-        for (id, a) in actions {
-            self.item_action(id, a);
+        self.open_properties(source);
+    }
+
+    fn layer_row(&self, u: &Ui, it: &SceneItem) -> Option<El> {
+        let k = u.k;
+        let src = self.col.source(it.source)?;
+        let err = self.engine.runtime(it.source).and_then(|r| r.shared.error());
+        let (id, source) = (it.id, it.source);
+        let toggle = |i: &'static rune::Icon, label: &str, on: bool, a: ItemAction, key: &str| {
+            tool(i, label)
+                .variant(if on { IconButtonVariant::Ghost } else { IconButtonVariant::GhostMuted })
+                .side(22.0)
+                .on_press(move |s: &mut Studio| s.item_action(id, a))
+                .build(k)
+                .key(format!("{key}-{id}"))
+        };
+        let (lock, lock_label) = if it.locked { (&icons::LOCK, tr!("Unlock")) } else { (&icons::LOCK_OPEN, tr!("Lock")) };
+        let (eye, eye_label) = if it.visible { (&icons::EYE, tr!("Hide")) } else { (&icons::EYE_OFF, tr!("Show")) };
+        let sign = match &err {
+            Some(_) => icon(&icons::TRIANGLE_ALERT, 14.0).color(k.c.warning.icon),
+            None => icon(src.kind.icon(), 14.0).color(if it.visible { k.c.text_muted } else { k.c.text_faint }),
+        };
+        let mut row_el = SidebarRow::new(&src.name)
+            .avatar(sign)
+            .selected(self.selected_item == Some(id))
+            .trailing(row().gap(0.0).children([toggle(lock, lock_label, it.locked, ItemAction::ToggleLock, "lock"), toggle(eye, eye_label, it.visible, ItemAction::ToggleVisible, "eye")]))
+            .on_select(move |s: &mut Studio, _| s.select_item(Some(id)))
+            .on_double_click(move |s: &mut Studio, _| {
+                s.select_item(Some(id));
+                s.open_properties(source);
+            })
+            .build(k)
+            .key(format!("layer-{id}"))
+            .on_secondary_press(move |s: &mut Studio, at: PointerPress, _: &mut Tx| {
+                s.select_item(Some(id));
+                s.context = Some(Context::Layer(Some(id), at));
+            });
+        if !it.visible {
+            row_el = row_el.dim(0.6);
         }
-        let scene = self.col.current_scene;
-        if let Some(kind) = add_kind {
-            let source = self.col.add_source(kind.type_name(), kind);
-            if let Some(item) = self.col.add_item(scene, source) {
-                self.select_item(Some(item));
-            }
-            self.open_properties(source);
+        if let Some(e) = err {
+            row_el = row_el.help(e);
         }
-        if let Some(source) = add_existing {
-            if let Some(item) = self.col.add_item(scene, source) {
-                self.select_item(Some(item));
-            }
-        }
+        Some(row_el)
     }
 }

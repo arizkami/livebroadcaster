@@ -1,340 +1,358 @@
 //! Right sidebar: Audio (a channel card per audio source + master bus), Properties (the
 //! inspector) and Health (stream / recording / performance).
 
+use std::collections::HashMap;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
-use eframe::egui::{self, pos2, vec2, RichText};
-use sphere_ui::{self as sui, Icon};
+use rune::{col, icon, row, text, Color, El, Live, ScrollSpec, Tx};
+use rune_kit::{Badge, BadgeVariant, Card, DescriptionList, IconButtonVariant, MenuItem, Placement, Slider};
 
-use super::{hms, RightTab, StudioApp};
+use super::fields::{empty, hint, menu, meter_bar, segmented, tool, Ui};
+use super::{hms, icons, RightTab, Studio};
 use crate::audio::{fader_to_gain, gain_to_db, gain_to_fader};
-use crate::model::{Id, SourceKind};
+use crate::model::{AppAudioMode, Id, MonitorMode, SourceConfig, SourceKind};
 use crate::output::rtmp::StreamState;
 
 const FLOOR_DB: f32 = -60.0;
 /// Peak hold before it falls.
 const HOLD: Duration = Duration::from_millis(1200);
 
-/// Meter ballistics: instant attack, ~25 dB/s release, peak hold.
-fn ballistics(state: &mut (f32, f32, Instant), level: f32, dt: f32) -> (f32, f32) {
-    let db = gain_to_db(level).max(FLOOR_DB);
-    state.0 = if db > state.0 { db } else { (state.0 - 25.0 * dt).max(db) };
-    if db >= state.1 || state.2.elapsed() > HOLD {
-        state.1 = if db >= state.1 { db } else { (state.1 - 15.0 * dt).max(db) };
-        if db >= state.1 {
-            state.2 = Instant::now();
-        }
-    }
-    (state.0, state.1)
+/// A level meter: its needle, and the live values the bar on screen follows.
+struct Meter {
+    level: f32,
+    peak: f32,
+    peak_at: Instant,
+    bar: Live<f32>,
+    tick: Live<f32>,
+    color: Live<Color>,
 }
 
-impl StudioApp {
-    pub(crate) fn right_sidebar(&mut self, ui: &mut egui::Ui) {
-        let p = sui::palette();
-        egui::Frame::new()
-            .fill(p.surface_panel)
-            .stroke(egui::Stroke::new(1.0f32, p.border_panel))
-            .corner_radius(sui::radius::cr(sui::radius::SURFACE))
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.set_min_height(ui.available_height());
-                ui.spacing_mut().item_spacing.y = 0.0;
-                sui::tabs(
-                    ui,
-                    &mut self.right_tab,
-                    &[(RightTab::Audio, Icon::AudioLines, tr!("Audio")), (RightTab::Properties, Icon::SlidersHorizontal, tr!("Properties")), (RightTab::Health, Icon::Activity, tr!("Health"))],
-                );
-                ui.spacing_mut().item_spacing.y = sui::space::SNUG;
-                egui::Frame::new().inner_margin(egui::Margin::same(sui::space::BASE as i8)).show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    match self.right_tab {
-                        RightTab::Audio => self.audio_tab(ui),
-                        RightTab::Properties => self.properties_tab(ui),
-                        RightTab::Health => self.health_tab(ui),
-                    }
-                });
-            });
+impl Meter {
+    fn new() -> Meter {
+        Meter { level: FLOOR_DB, peak: FLOOR_DB, peak_at: Instant::now(), bar: Live::new(0.0), tick: Live::new(0.0), color: Live::new(Color::TRANSPARENT) }
+    }
+
+    /// Ballistics: instant attack, ~25 dB/s release, peak hold.
+    fn feed(&mut self, gain: f32, dt: f32) {
+        let db = gain_to_db(gain).max(FLOOR_DB);
+        self.level = if db > self.level { db } else { (self.level - 25.0 * dt).max(db) };
+        if db >= self.peak || self.peak_at.elapsed() > HOLD {
+            self.peak = if db >= self.peak { db } else { (self.peak - 15.0 * dt).max(db) };
+            if db >= self.peak {
+                self.peak_at = Instant::now();
+            }
+        }
+    }
+
+    fn show(&self, muted: bool, kit: &rune_kit::Kit) {
+        let frac = |db: f32| ((db - FLOOR_DB) / -FLOOR_DB).clamp(0.0, 1.0);
+        self.bar.set(frac(self.level));
+        self.tick.set(frac(self.peak));
+        let c = &kit.c;
+        self.color.set(match self.level {
+            _ if muted => c.text_faint,
+            l if l > -3.0 => c.danger.icon,
+            l if l > -12.0 => c.warning.icon,
+            _ => c.success.icon,
+        });
+    }
+}
+
+/// Every meter on screen.
+pub struct Meters {
+    channels: HashMap<Id, Meter>,
+    master: [Meter; 2],
+    at: Instant,
+}
+
+impl Default for Meters {
+    fn default() -> Self {
+        Meters { channels: HashMap::new(), master: [Meter::new(), Meter::new()], at: Instant::now() }
+    }
+}
+
+fn db_text(gain: f32) -> String {
+    let db = gain_to_db(gain);
+    if db.is_finite() {
+        format!("{db:+.1} dB")
+    } else {
+        "−∞ dB".into()
+    }
+}
+
+impl Studio {
+    /// Sources in the mixer: the always-on ones, then the scene's.
+    fn channels(&self) -> Vec<Id> {
+        let mut ids: Vec<Id> = self.col.global_audio.clone();
+        for it in self.col.scene(self.col.current_scene).map(|s| s.items.as_slice()).unwrap_or_default() {
+            if !ids.contains(&it.source) && self.col.source(it.source).is_some_and(|s| s.kind.has_audio()) {
+                ids.push(it.source);
+            }
+        }
+        ids
+    }
+
+    /// Bring every meter up to now. They are live values: the window isn't rebuilt for them.
+    pub(super) fn move_meters(&mut self) {
+        let dt = self.meters.at.elapsed().as_secs_f32();
+        if dt < 0.005 {
+            return;
+        }
+        self.meters.at = Instant::now();
+        let dt = dt.min(0.1);
+        let ids = self.channels();
+        self.meters.channels.retain(|id, _| ids.contains(id));
+        for id in ids {
+            let rt = self.engine.runtime(id);
+            let gain = rt.filter(|r| r.shared.is_active()).and_then(|r| r.shared.audio.as_ref().map(|t| t.level.get())).unwrap_or(0.0);
+            let muted = self.col.source(id).is_some_and(|s| s.muted);
+            let m = self.meters.channels.entry(id).or_insert_with(Meter::new);
+            m.feed(gain, dt);
+            m.show(muted, &self.kits[(self.settings.appearance == crate::model::Appearance::Dark) as usize]);
+        }
+        for ch in 0..2 {
+            let gain = self.engine.shared.master_level[ch].get();
+            self.meters.master[ch].feed(gain, dt);
+            self.meters.master[ch].show(false, self.kit());
+        }
+    }
+
+    pub(super) fn right_sidebar(&self, u: &mut Ui) -> El {
+        let tabs = segmented(
+            u,
+            "right-tabs",
+            &[(RightTab::Audio, tr!("Audio")), (RightTab::Properties, tr!("Properties")), (RightTab::Health, tr!("Health"))],
+            self.right_tab,
+            |s, t| s.right_tab = t,
+        )
+        .as_tabs()
+        .build(u.k);
+        let body = match self.right_tab {
+            RightTab::Audio => self.audio_tab(u),
+            RightTab::Properties => scrolled("properties", self.properties_tab(u)),
+            RightTab::Health => scrolled("health", self.health_tab(u)),
+        };
+        col().w_full().h_full().min_h(0.0).children([row().w_full().px(10.0).py(8.0).child(tabs), body])
     }
 
     // -- Audio --------------------------------------------------------------------------------
 
-    fn audio_tab(&mut self, ui: &mut egui::Ui) {
-        let p = sui::palette();
-        let mut ids: Vec<Id> = self.col.global_audio.clone();
-        if let Some(scene) = self.col.scene(self.col.current_scene) {
-            for it in &scene.items {
-                if !ids.contains(&it.source) && self.col.source(it.source).is_some_and(|s| s.kind.has_audio()) {
-                    ids.push(it.source);
-                }
+    fn audio_tab(&self, u: &mut Ui) -> El {
+        let ids = self.channels();
+        let mut list = col().w_full().px(10.0).gap(4.0);
+        if ids.is_empty() {
+            list = list.child(empty(u, &icons::VOLUME_X, tr!("No audio"), tr!("Add a microphone or desktop audio below")));
+        }
+        for id in ids {
+            if let Some(src) = self.col.source(id) {
+                list = list.child(self.channel(u, src));
             }
         }
-        let dt = ui.input(|i| i.stable_dt).min(0.1);
-        let mut open_props = None;
-        let mut add_global = None;
-        let master_h = 92.0;
-        egui::ScrollArea::vertical().id_salt("mixer").max_height((ui.available_height() - master_h).max(80.0)).auto_shrink([false, false]).show(ui, |ui| {
-            if ids.is_empty() {
-                sui::empty_state(ui, Icon::VolumeX, tr!("No audio"), tr!("Add a microphone or desktop audio below"));
+        let master = self.master(u);
+        col().key("audio").w_full().grow(1.0).min_h(0.0).children([
+            col().w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec::default()).child(list),
+            row().w_full().px(10.0).py(10.0).child(master),
+        ])
+    }
+
+    fn channel(&self, u: &Ui, src: &SourceConfig) -> El {
+        let k = u.k;
+        let id = src.id;
+        let err = self.engine.runtime(id).and_then(|r| r.shared.error());
+        let global = self.col.global_audio.contains(&id);
+        // The strip's colour: global devices (always mixed) carry the accent.
+        let ink = match () {
+            _ if err.is_some() => k.c.warning.icon,
+            _ if src.muted => k.c.text_faint,
+            _ if global => k.c.info.icon,
+            _ => k.c.icon_muted,
+        };
+        let mode = src.monitor_mode();
+        let edit = move |s: &mut Studio, f: &dyn Fn(&mut SourceConfig)| {
+            if let Some(src) = s.col.source_mut(id) {
+                f(src);
             }
-            for id in &ids {
-                let rt = self.engine.runtime(*id);
-                let level = rt.as_ref().and_then(|r| r.shared.audio.as_ref().map(|t| t.level.get())).unwrap_or(0.0);
-                let active = rt.as_ref().is_some_and(|r| r.shared.is_active());
-                let err = rt.as_ref().and_then(|r| r.shared.error());
-                let st = self.meters.entry(*id).or_insert((FLOOR_DB, FLOOR_DB, Instant::now()));
-                let (lvl, peak) = ballistics(st, if active { level } else { 0.0 }, dt);
-                let global = self.col.global_audio.contains(id);
-                let Some(src) = self.col.source_mut(*id) else { continue };
-                channel_card(ui, src, global, lvl, peak, err.as_deref(), &mut open_props);
-                ui.add_space(sui::space::SNUG);
-            }
-        });
-        // Master bus.
-        ui.add_space(sui::space::TIGHT);
-        let card = egui::Frame::new()
-            .fill(p.surface_panel_raised)
-            .stroke(egui::Stroke::new(1.0f32, p.border_subtle))
-            .corner_radius(sui::radius::cr(sui::radius::SURFACE))
-            .inner_margin(egui::Margin::same(sui::space::BASE as i8));
-        card.show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.horizontal(|ui| {
-                sui::icons::icon(ui, Icon::AudioLines, 14.0, p.accent_primary);
-                ui.label(RichText::new(tr!("Master")).font(sui::semibold(sui::typography::UI_SM)).color(p.text_primary));
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let add = ui.add(sui::IconButton::new(Icon::Plus).tooltip(tr!("Add a global audio device")));
-                    sui::popover(ui, &add, egui::Id::new("add-global-audio"), |ui| {
-                        sui::menu_header(ui, tr!("Always-on audio"));
-                        if sui::menu_item(ui, Some(Icon::Speaker), tr!("Desktop audio (output capture)"), None).clicked() {
-                            add_global = Some(SourceKind::AudioOutput { device: None });
-                        }
-                        if sui::menu_item(ui, Some(Icon::AudioLines), tr!("System sound (all applications)"), None).clicked() {
-                            add_global = Some(SourceKind::AppAudio { mode: crate::model::AppAudioMode::System, exe: String::new(), title: String::new() });
-                        }
-                        if sui::menu_item(ui, Some(Icon::AppWindow), tr!("Application audio"), None).clicked() {
-                            add_global = Some(SourceKind::AppAudio { mode: crate::model::AppAudioMode::Only, exe: String::new(), title: String::new() });
-                        }
-                        if sui::menu_item(ui, Some(Icon::Mic), tr!("Microphone (input capture)"), None).clicked() {
-                            add_global = Some(SourceKind::AudioInput { device: None });
-                        }
-                    });
-                    let db = gain_to_db(self.col.master_volume);
-                    ui.label(RichText::new(if db.is_finite() { format!("{db:+.1} dB") } else { "−∞ dB".into() }).font(sui::mono(sui::typography::UI_XS)).color(p.text_muted));
-                });
-            });
-            let levels: Vec<(f32, f32)> = (0..2)
-                .map(|c| {
-                    let lvl = self.engine.shared.master_level[c].get();
-                    ballistics(&mut self.master_meter[c], lvl, dt)
+        };
+        let mut name = text(&src.name).font(k.ty.ui_medium).color(k.c.text_base).truncate().grow(1.0).min_w(0.0);
+        if let Some(e) = &err {
+            name = name.help(e);
+        }
+        let head = row().w_full().gap(6.0).center_y().children([
+            icon(if err.is_some() { &icons::TRIANGLE_ALERT } else { src.kind.icon() }, 14.0).color(ink),
+            name,
+            tool(if src.muted { &icons::VOLUME_X } else { &icons::VOLUME_2 }, if src.muted { tr!("Unmute") } else { tr!("Mute") })
+                .variant(if src.muted { IconButtonVariant::GhostDanger } else { IconButtonVariant::Ghost })
+                .side(24.0)
+                .on_press(move |s: &mut Studio| edit(s, &|src| src.muted ^= true))
+                .build(k)
+                .key(format!("mute-{id}")),
+            // Monitoring: click cycles Output only → Monitor + output → Monitor only.
+            tool(if mode.heard() { &icons::HEADPHONES } else { &icons::HEADPHONE_OFF }, &trf!("Monitoring: {mode} (click to change)", mode = mode.name()))
+                .variant(if mode.heard() { IconButtonVariant::Ghost } else { IconButtonVariant::GhostMuted })
+                .side(24.0)
+                .on_press(move |s: &mut Studio| {
+                    let next = match mode {
+                        MonitorMode::Off => MonitorMode::MonitorAndOutput,
+                        MonitorMode::MonitorAndOutput => MonitorMode::MonitorOnly,
+                        MonitorMode::MonitorOnly => MonitorMode::Off,
+                    };
+                    edit(s, &|src| src.monitor = Some(next));
                 })
-                .collect();
-            let w = ui.available_width();
-            sui::meter(ui, &[levels[0].0, levels[1].0], &[levels[0].1, levels[1].1], w, false);
-            let mut pos = gain_to_fader(self.col.master_volume);
-            if ui.add(sui::Fader::new(&mut pos).default_value(gain_to_fader(1.0))).changed() {
-                self.col.master_volume = fader_to_gain(pos);
-            }
-        });
-        if let Some(id) = open_props {
-            self.open_properties(id);
+                .build(k)
+                .key(format!("monitor-{id}")),
+            tool(&icons::SLIDERS_HORIZONTAL, tr!("Properties")).side(24.0).on_press(move |s: &mut Studio, tx: &mut Tx| {
+                // The button goes away with its tab: don't let its focus land on a field.
+                tx.blur();
+                s.open_properties(id);
+            }).build(k).key(format!("props-{id}")),
+        ]);
+        let mut strip = col().w_full().gap(4.0).child(head);
+        if let Some(m) = self.meters.channels.get(&id) {
+            strip = strip.child(meter_bar(u, &m.bar, &m.tick, &m.color));
         }
-        if let Some(kind) = add_global {
-            let name = match kind {
-                SourceKind::AudioOutput { .. } => tr!("Desktop Audio"),
-                SourceKind::AppAudio { mode: crate::model::AppAudioMode::System, .. } => tr!("System Sound"),
-                SourceKind::AppAudio { .. } => tr!("Application Audio"),
-                _ => tr!("Microphone"),
-            };
-            let id = self.col.add_source(name, kind);
-            self.col.global_audio.push(id);
-            self.open_properties(id);
+        let strip = strip.child(fader(u, &format!("volume-{id}"), &src.name, src.volume, move |s, gain| edit(s, &|src| src.volume = gain)));
+        Card::new().accent(ink).child(strip).build(k).key(format!("channel-{id}"))
+    }
+
+    fn master(&self, u: &mut Ui) -> El {
+        let k = u.k;
+        let trigger = tool(&icons::PLUS, tr!("Add a global audio device")).side(24.0).build(k);
+        let mut add = menu(self, "add-global-audio").trigger(trigger).placement(Placement::TopEnd).label(tr!("Always-on audio")).group_label(tr!("Always-on audio"));
+        let app = |mode| SourceKind::AppAudio { mode, exe: String::new(), title: String::new() };
+        for (i, label, name, kind) in [
+            (&icons::SPEAKER, tr!("Desktop audio (output capture)"), tr!("Desktop Audio"), SourceKind::AudioOutput { device: None }),
+            (&icons::AUDIO_LINES, tr!("System sound (all applications)"), tr!("System Sound"), app(AppAudioMode::System)),
+            (&icons::APP_WINDOW, tr!("Application audio"), tr!("Application Audio"), app(AppAudioMode::Only)),
+            (&icons::MIC, tr!("Microphone (input capture)"), tr!("Microphone"), SourceKind::AudioInput { device: None }),
+        ] {
+            add = add.item(MenuItem::new(label).icon(i).on_select(move |s: &mut Studio| {
+                let id = s.col.add_source(name, kind.clone());
+                s.col.global_audio.push(id);
+                s.open_properties(id);
+            }));
         }
+        let head = row().w_full().gap(6.0).center_y().children([
+            icon(&icons::AUDIO_LINES, 14.0).color(k.c.text_muted),
+            text(tr!("Master")).font(k.ty.ui_medium).color(k.c.text_base).grow(1.0),
+            add.build(k, &mut u.layer),
+        ]);
+        let [l, r] = &self.meters.master;
+        let bars = col().w_full().gap(3.0).children([meter_bar(u, &l.bar, &l.tick, &l.color), meter_bar(u, &r.bar, &r.tick, &r.color)]);
+        let fader = fader(u, "volume-master", tr!("Master"), self.col.master_volume, |s, gain| s.col.master_volume = gain);
+        Card::new().child(col().w_full().gap(4.0).children([head, bars, fader])).build(k)
     }
 
     // -- Health -------------------------------------------------------------------------------
 
-    fn health_tab(&mut self, ui: &mut egui::Ui) {
-        let p = sui::palette();
-        egui::ScrollArea::vertical().id_salt("health").auto_shrink([false, false]).show(ui, |ui| {
-            let out = &self.engine.outputs.state;
-            let stats = &self.engine.shared.stats;
-            // Stream.
-            let stream = out.stream.lock().clone();
-            health_card(ui, Icon::Radio, tr!("Stream"), |ui| match &stream {
-                Some(s) => {
-                    let state = s.state.lock().clone();
-                    let (txt, c) = match &state {
-                        StreamState::Live => (tr!("Live").to_string(), p.status_error),
-                        StreamState::Connecting => (tr!("Connecting").to_string(), p.status_warning),
-                        StreamState::Reconnecting { attempt } => (trf!("Reconnecting #{attempt}", attempt), p.status_warning),
-                        StreamState::Failed(e) => (trf!("Failed: {e}", e), p.status_error),
-                        StreamState::Stopped => (tr!("Stopped").to_string(), p.text_muted),
-                    };
-                    sui::chip(ui, &txt, c, if state == StreamState::Live { sui::ChipStyle::Solid } else { sui::ChipStyle::Soft }, None, true);
-                    let sent = s.frames_sent.load(Ordering::Relaxed);
-                    let dropped = s.frames_dropped.load(Ordering::Relaxed);
-                    let pct = if sent + dropped > 0 { dropped as f32 * 100.0 / (sent + dropped) as f32 } else { 0.0 };
-                    stat_grid(ui, &[
+    fn health_tab(&self, u: &Ui) -> El {
+        let k = u.k;
+        let out = &self.engine.outputs.state;
+        let stats = &self.engine.shared.stats;
+        // Stream.
+        let stream = out.stream.lock().clone();
+        let mut live = Card::new().title(tr!("Stream"), Some(&icons::RADIO));
+        live = match &stream {
+            Some(s) => {
+                let (label, variant) = match &*s.state.lock() {
+                    StreamState::Live => (tr!("Live").to_string(), BadgeVariant::Danger),
+                    StreamState::Connecting => (tr!("Connecting").to_string(), BadgeVariant::Warning),
+                    StreamState::Reconnecting { attempt } => (trf!("Reconnecting #{attempt}", attempt), BadgeVariant::Warning),
+                    StreamState::Failed(e) => (trf!("Failed: {e}", e), BadgeVariant::Danger),
+                    StreamState::Stopped => (tr!("Stopped").to_string(), BadgeVariant::Neutral),
+                };
+                let sent = s.frames_sent.load(Ordering::Relaxed);
+                let dropped = s.frames_dropped.load(Ordering::Relaxed);
+                let pct = if sent + dropped > 0 { dropped as f32 * 100.0 / (sent + dropped) as f32 } else { 0.0 };
+                live.child(row().child(Badge::new(label).variant(variant).build(k))).child(stat_list(
+                    u,
+                    &[
                         (tr!("Uptime"), hms(s.live_since.lock().map(|t| t.elapsed()).unwrap_or_default())),
                         (tr!("Bitrate"), format!("{:.0} kb/s", self.bitrate.2)),
                         (tr!("Data sent"), format!("{:.1} MB", s.bytes_sent.load(Ordering::Relaxed) as f64 / 1e6)),
                         (tr!("Dropped"), format!("{dropped} ({pct:.1}%)")),
                         (tr!("Server"), self.settings.stream.server_url()),
-                    ]);
-                }
-                None => {
-                    sui::hint(ui, tr!("Not streaming. Set the service and key in Settings → Stream, then Go Live."));
-                }
-            });
-            // Recording.
-            let rec = out.recording.lock().as_ref().map(|r| (r.path.clone(), r.since.elapsed()));
-            health_card(ui, Icon::CircleDot, tr!("Recording"), |ui| match &rec {
-                Some((path, d)) => {
-                    let size = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
-                    stat_grid(ui, &[
+                    ],
+                ))
+            }
+            None => live.child(hint(u, tr!("Not streaming. Set the service and key in Settings → Stream, then Go Live."))),
+        };
+        // Recording.
+        let rec = out.recording.lock().as_ref().map(|r| (r.path.clone(), r.since.elapsed()));
+        let mut recording = Card::new().title(tr!("Recording"), Some(&icons::CIRCLE_DOT));
+        recording = match &rec {
+            Some((path, d)) => {
+                let size = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+                recording.child(stat_list(
+                    u,
+                    &[
                         (tr!("Duration"), hms(*d)),
                         (tr!("Size"), format!("{:.1} MB", size as f64 / 1e6)),
                         (tr!("File"), path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()),
-                    ]);
-                }
-                None => {
-                    sui::hint(ui, trf!("Not recording. Files go to {path}", path = self.settings.output.record_path));
-                }
-            });
-            // Performance.
-            health_card(ui, Icon::Gauge, tr!("Performance"), |ui| {
-                let enc = out.encoded_frames.load(Ordering::Relaxed);
-                let skipped = self.engine.shared.taps.skipped_frames.load(Ordering::Relaxed);
-                stat_grid(ui, &[
-                    (tr!("CPU"), format!("{:.1} %", self.cpu)),
-                    (tr!("Canvas"), format!("{}×{} @ {}", self.settings.video.width, self.settings.video.height, self.settings.video.fps)),
-                    (tr!("Render rate"), format!("{:.2} fps", stats.fps.get())),
-                    (tr!("Render time"), format!("{:.2} ms", stats.render_ms.get())),
-                    (tr!("Missed frames"), stats.lagged.load(Ordering::Relaxed).to_string()),
-                    (tr!("Encode time"), format!("{:.2} ms", out.encode_ms.get())),
-                    (tr!("Encoded / skipped"), format!("{enc} / {skipped}")),
-                    (tr!("Audio resets"), stats.mixer_underruns.load(Ordering::Relaxed).to_string()),
-                ]);
-                let pr = self.preview.stats.report;
-                stat_grid(ui, &[
-                    (tr!("Preview"), format!("{:.1} fps (UI {:.1})", pr.fps, pr.ui_fps)),
-                    (tr!("Preview gaps"), trf!("worst {ms} ms, missed {missed}", ms = format!("{:.1}", pr.worst_gap_ms), missed = pr.missed)),
-                    (tr!("UI frame"), trf!("{ms} ms (+ upload {upload} ms), worst gap {gap} ms", ms = format!("{:.2}", pr.ui_ms), upload = format!("{:.2}", pr.upload_ms), gap = format!("{:.1}", pr.worst_ui_gap_ms))),
-                    (tr!("Preview GPU"), self.gpu_label.clone()),
-                ]);
-                let desc = out.encoder_desc.lock().clone();
-                if !desc.is_empty() {
-                    sui::hint(ui, desc);
-                }
-            });
-        });
-    }
-}
-
-fn channel_card(ui: &mut egui::Ui, src: &mut crate::model::SourceConfig, global: bool, lvl: f32, peak: f32, err: Option<&str>, open_props: &mut Option<Id>) {
-    let p = sui::palette();
-    egui::Frame::new()
-        .fill(p.surface_card)
-        .stroke(egui::Stroke::new(1.0f32, p.border_subtle))
-        .corner_radius(sui::radius::cr(sui::radius::SURFACE))
-        .inner_margin(egui::Margin::same(sui::space::BASE as i8))
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.spacing_mut().item_spacing.y = sui::space::SNUG;
-            ui.horizontal(|ui| {
-                // Global devices (always mixed) carry the accent on their icon.
-                let icon_c = if err.is_some() {
-                    p.status_warning
-                } else if src.muted {
-                    p.text_faint
-                } else if global {
-                    p.accent_primary
-                } else {
-                    p.text_muted
-                };
-                sui::icons::icon(ui, if err.is_some() { Icon::TriangleAlert } else { src.kind.icon() }, 14.0, icon_c);
-                let name = ui.add(egui::Label::new(RichText::new(&src.name).font(sui::semibold(sui::typography::UI_SM)).color(p.text_primary)).truncate());
-                if let Some(e) = err {
-                    name.on_hover_text(e);
-                }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.add(sui::IconButton::new(Icon::SlidersHorizontal).size(22.0).tooltip(tr!("Properties"))).clicked() {
-                        *open_props = Some(src.id);
-                    }
-                    // Monitoring: click cycles Output only → Monitor + output → Monitor only.
-                    use crate::model::MonitorMode as M;
-                    let mode = src.monitor_mode();
-                    let mon = sui::IconButton::new(if mode.heard() { Icon::Headphones } else { Icon::HeadphoneOff })
-                        .size(22.0)
-                        .active(mode.heard())
-                        .color(if mode.heard() { p.accent_primary } else { p.text_faint })
-                        .tooltip(trf!("Monitoring: {mode} (click to change)", mode = mode.name()));
-                    if ui.add(mon).clicked() {
-                        src.monitor = Some(match mode {
-                            M::Off => M::MonitorAndOutput,
-                            M::MonitorAndOutput => M::MonitorOnly,
-                            M::MonitorOnly => M::Off,
-                        });
-                    }
-                    let mute = sui::IconButton::new(if src.muted { Icon::VolumeX } else { Icon::Volume2 })
-                        .size(22.0)
-                        .active(src.muted)
-                        .color(if src.muted { p.state_mute } else { p.text_muted })
-                        .tooltip(if src.muted { tr!("Unmute") } else { tr!("Mute") });
-                    if ui.add(mute).clicked() {
-                        src.muted ^= true;
-                    }
-                });
-            });
-            let w = ui.available_width();
-            sui::meter(ui, &[lvl], &[peak], w, src.muted);
-            let db = gain_to_db(src.volume);
-            let vol = if db.is_finite() { format!("{db:+.1} dB") } else { "−∞ dB".into() };
-            let mut pos = gain_to_fader(src.volume);
-            ui.horizontal(|ui| {
-                let fader = sui::Fader::new(&mut pos).default_value(gain_to_fader(1.0)).width(ui.available_width() - 62.0);
-                let fader = if src.muted { fader.color(p.text_faint) } else { fader };
-                if ui.add(fader).changed() {
-                    src.volume = fader_to_gain(pos);
-                }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.label(RichText::new(vol).font(sui::mono(sui::typography::UI_XS)).color(p.text_muted));
-                });
-            });
-
-        });
-}
-
-fn health_card(ui: &mut egui::Ui, icon: Icon, title: &str, body: impl FnOnce(&mut egui::Ui)) {
-    let p = sui::palette();
-    egui::Frame::new()
-        .fill(p.surface_card)
-        .stroke(egui::Stroke::new(1.0f32, p.border_subtle))
-        .corner_radius(sui::radius::cr(sui::radius::SURFACE))
-        .inner_margin(egui::Margin::same(sui::space::LOOSE as i8))
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.horizontal(|ui| {
-                sui::icons::icon(ui, icon, 14.0, p.accent_primary);
-                ui.label(RichText::new(title).font(sui::semibold(sui::typography::UI_SM)).color(p.text_primary));
-            });
-            body(ui);
-        });
-    ui.add_space(sui::space::BASE);
-}
-
-fn stat_grid(ui: &mut egui::Ui, rows: &[(&str, String)]) {
-    let p = sui::palette();
-    for (k, v) in rows {
-        let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 18.0), egui::Sense::hover());
-        let kg = ui.painter().layout_no_wrap(k.to_string(), sui::regular(sui::typography::UI_XS), p.text_muted);
-        ui.painter().galley(pos2(rect.left(), rect.center().y - kg.size().y / 2.0), kg, p.text_muted);
-        let job = egui::text::LayoutJob {
-            wrap: egui::text::TextWrapping::truncate_at_width(rect.width() * 0.62),
-            ..egui::text::LayoutJob::simple_singleline(v.clone(), sui::mono(sui::typography::UI_XS), p.text_primary)
+                    ],
+                ))
+            }
+            None => recording.child(hint(u, trf!("Not recording. Files go to {path}", path = self.settings.output.record_path))),
         };
-        let vg = ui.painter().layout_job(job);
-        ui.painter().galley(pos2(rect.right() - vg.size().x, rect.center().y - vg.size().y / 2.0), vg, p.text_primary);
+        // Performance.
+        let enc = out.encoded_frames.load(Ordering::Relaxed);
+        let skipped = self.engine.shared.taps.skipped_frames.load(Ordering::Relaxed);
+        let v = &self.settings.video;
+        let pr = *self.report.lock();
+        let gpu = crate::gpu::in_use().unwrap_or_else(|| tr!("None (drawing on the CPU)").into());
+        let mut performance = Card::new().title(tr!("Performance"), Some(&icons::GAUGE)).child(stat_list(
+            u,
+            &[
+                (tr!("CPU"), format!("{:.1} %", self.cpu)),
+                (tr!("Canvas"), format!("{}×{} @ {}", v.width, v.height, v.fps)),
+                (tr!("Render rate"), format!("{:.2} fps", stats.fps.get())),
+                (tr!("Render time"), format!("{:.2} ms", stats.render_ms.get())),
+                (tr!("Missed frames"), stats.lagged.load(Ordering::Relaxed).to_string()),
+                (tr!("Encode time"), format!("{:.2} ms", out.encode_ms.get())),
+                (tr!("Encoded / skipped"), format!("{enc} / {skipped}")),
+                (tr!("Audio resets"), stats.mixer_underruns.load(Ordering::Relaxed).to_string()),
+                (tr!("Compositor"), self.engine.shared.compositor_name.lock().clone()),
+                (tr!("Preview"), format!("{:.1} fps (UI {:.1})", pr.fps, pr.ui_fps)),
+                (tr!("Preview gaps"), trf!("worst {ms} ms, missed {missed}", ms = format!("{:.1}", pr.worst_gap_ms), missed = pr.missed)),
+                (tr!("UI frame"), trf!("{ms} ms (+ upload {upload} ms), worst gap {gap} ms", ms = format!("{:.2}", pr.ui_ms), upload = format!("{:.2}", pr.upload_ms), gap = format!("{:.1}", pr.worst_ui_gap_ms))),
+                (tr!("Preview GPU"), gpu),
+            ],
+        ));
+        let desc = out.encoder_desc.lock().clone();
+        if !desc.is_empty() {
+            performance = performance.child(hint(u, desc));
+        }
+        col().w_full().gap(10.0).children([live.build(k), recording.build(k), performance.build(k)])
     }
+}
+
+fn scrolled(key: &str, body: El) -> El {
+    col().key(key).w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec::default()).child(col().w_full().px(12.0).py(6.0).child(body))
+}
+
+/// A volume fader and its level in dB; double-click it for 0 dB.
+fn fader(u: &Ui, key: &str, name: &str, gain: f32, set: impl Fn(&mut Studio, f32) + Clone + 'static) -> El {
+    let unity = set.clone();
+    let slider = Slider::new(key, gain_to_fader(gain))
+        .range(0.0..=1.0)
+        .step(0.001)
+        .keyboard_step(0.02)
+        .label(name)
+        .hide_label()
+        .fill()
+        .value_text(db_text(gain))
+        .on_change(move |s: &mut Studio, pos, _| set(s, fader_to_gain(pos)))
+        .build(u.k);
+    row().w_full().gap(8.0).center_y().children([
+        row().grow(1.0).min_w(0.0).child(slider).on_double_press(move |s: &mut Studio, _: &mut Tx| unity(s, 1.0)),
+        row().w(58.0).justify_end().child(text(db_text(gain)).font(u.k.ty.text_xsmall).color(u.k.c.text_muted)),
+    ])
+}
+
+fn stat_list(u: &Ui, rows: &[(&str, String)]) -> El {
+    let mut list = DescriptionList::new().label_width(104.0).row_gap(4.0);
+    for (l, v) in rows {
+        list = list.item(*l, v.clone());
+    }
+    list.build(u.k)
 }

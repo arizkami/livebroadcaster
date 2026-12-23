@@ -1,78 +1,82 @@
-//! The wgpu device for the window and preview: graphics API, adapter and present mode from
-//! [`PreviewSettings`], applied when the window is created.
+//! Which GPU and graphics API draw the window and preview: picked from [`PreviewSettings`] when
+//! Rune asks for a device.
 
-use std::sync::Arc;
-
-use eframe::egui_wgpu::{self, wgpu};
+use parking_lot::Mutex;
+use rune_gpu::{AdapterInfo, Backend, DeviceType};
 
 use crate::model::{GpuBackend, PreviewSettings};
 
-fn backends(b: GpuBackend) -> wgpu::Backends {
-    match b {
-        GpuBackend::Auto => wgpu::Backends::PRIMARY,
-        // A settings file from Windows may still say DX12. That backend does not exist elsewhere.
-        GpuBackend::Dx12 => {
-            if cfg!(windows) { wgpu::Backends::DX12 } else { wgpu::Backends::PRIMARY }
-        }
-        GpuBackend::Vulkan => wgpu::Backends::VULKAN,
-        GpuBackend::Gl => wgpu::Backends::GL,
-    }
-}
+/// What the last pick saw: every GPU's name, and the label of the one in use.
+static SEEN: Mutex<(Vec<String>, Option<String>)> = Mutex::new((Vec::new(), None));
 
-/// Discrete before integrated before anything else; on Windows DX12 before Vulkan / GL
-/// (flip-model presentation: even frame pacing with vsync, where a windowed Vulkan swapchain
-/// is composited by DWM and drops to ~40 fps at 60 Hz).
-fn rank(info: &wgpu::AdapterInfo) -> (u8, u8) {
+/// Discrete before integrated before anything else; on Windows DX12 before Vulkan (flip-model
+/// presentation: even frame pacing with vsync, where a windowed Vulkan swapchain is composited by
+/// DWM and drops to ~40 fps at 60 Hz).
+fn rank(info: &AdapterInfo) -> (u8, u8) {
     let device = match info.device_type {
-        wgpu::DeviceType::DiscreteGpu => 0,
-        wgpu::DeviceType::IntegratedGpu => 1,
-        wgpu::DeviceType::VirtualGpu => 2,
-        wgpu::DeviceType::Other => 3,
-        wgpu::DeviceType::Cpu => 4,
+        DeviceType::DiscreteGpu => 0,
+        DeviceType::IntegratedGpu => 1,
+        DeviceType::VirtualGpu => 2,
+        DeviceType::Other => 3,
+        DeviceType::Cpu => 4,
     };
     let api = match info.backend {
-        wgpu::Backend::Dx12 if cfg!(windows) => 0,
-        wgpu::Backend::Vulkan | wgpu::Backend::Metal => 1,
+        Backend::Dx12 if cfg!(windows) => 0,
+        Backend::Vulkan | Backend::Metal => 1,
         _ => 2,
     };
     (device, api)
 }
 
-/// A short label for an adapter: "NVIDIA GeForce GTX 1060 3GB · Vulkan".
-pub fn label(info: &wgpu::AdapterInfo) -> String {
-    format!("{} · {:?}", info.name, info.backend)
+/// A label for an adapter: "NVIDIA GeForce GTX 1060 3GB · Vulkan · DiscreteGpu".
+fn label(info: &AdapterInfo) -> String {
+    format!("{} · {:?} · {:?}", info.name, info.backend, info.device_type)
 }
 
-/// The same GPU under different APIs: OpenGL names it "NVIDIA GeForce GTX 1060 3GB/PCIe/SSE2",
-/// DX12 / Vulkan "NVIDIA GeForce GTX 1060 3GB".
-fn same_gpu(a: &str, b: &str) -> bool {
-    let base = |n: &str| n.split('/').next().unwrap_or(n).trim().to_ascii_lowercase();
-    base(a) == base(b)
+/// The GPU's own name: OpenGL called it "NVIDIA GeForce GTX 1060 3GB/PCIe/SSE2", and settings
+/// saved then may still say so.
+fn base(name: &str) -> &str {
+    name.split('/').next().unwrap_or(name).trim()
 }
 
-pub fn wgpu_options(p: &PreviewSettings) -> egui_wgpu::WgpuConfiguration {
-    let mut setup = egui_wgpu::WgpuSetupCreateNew::default();
-    setup.instance_descriptor.backends = backends(p.backend);
-    setup.power_preference = wgpu::PowerPreference::HighPerformance;
-    let wanted = p.adapter.clone();
-    setup.native_adapter_selector = Some(Arc::new(move |adapters: &[wgpu::Adapter], surface: Option<&wgpu::Surface<'_>>| {
-        let usable: Vec<&wgpu::Adapter> = adapters.iter().filter(|a| surface.is_none_or(|s| a.is_surface_supported(s))).collect();
-        if let Some(name) = &wanted {
-            if let Some(a) = usable.iter().filter(|a| same_gpu(&a.get_info().name, name)).min_by_key(|a| rank(&a.get_info())) {
-                log::info!("preview GPU (selected): {}", label(&a.get_info()));
-                return Ok((*a).clone());
-            }
-            log::warn!("preview GPU \"{name}\" is not available; picking automatically");
-        }
-        let best = usable.iter().min_by_key(|a| rank(&a.get_info())).copied().ok_or_else(|| "no GPU can draw to this window".to_string())?;
-        log::info!("preview GPU (auto): {}", label(&best.get_info()));
-        Ok(best.clone())
-    }));
-    egui_wgpu::WgpuConfiguration {
-        present_mode: if p.vsync { wgpu::PresentMode::AutoVsync } else { wgpu::PresentMode::AutoNoVsync },
-        // One queued frame: the preview shows the newest picture, not one from two vsyncs ago.
-        desired_maximum_frame_latency: Some(1),
-        wgpu_setup: egui_wgpu::WgpuSetup::CreateNew(setup),
-        ..Default::default()
+fn wants(backend: GpuBackend, info: &AdapterInfo) -> bool {
+    match backend {
+        // Rune has no OpenGL backend; settings saved by older versions may ask for it.
+        GpuBackend::Auto | GpuBackend::Gl => true,
+        // A settings file from Windows may still say DX12. That API does not exist elsewhere.
+        GpuBackend::Dx12 => info.backend == Backend::Dx12 || !cfg!(windows),
+        GpuBackend::Vulkan => info.backend == Backend::Vulkan,
     }
+}
+
+/// The adapter to use: the chosen GPU and API if they are there, else as close as possible.
+pub fn pick(p: &PreviewSettings, adapters: &[AdapterInfo]) -> Option<usize> {
+    let best = |usable: &dyn Fn(&AdapterInfo) -> bool| {
+        adapters.iter().enumerate().filter(|(_, a)| usable(a)).min_by_key(|(_, a)| rank(a)).map(|(i, _)| i)
+    };
+    let named = |a: &AdapterInfo| p.adapter.as_ref().is_some_and(|n| base(&a.name).eq_ignore_ascii_case(base(n)));
+    let chosen = best(&|a| named(a) && wants(p.backend, a)).or_else(|| best(&named));
+    if let (Some(name), None) = (&p.adapter, chosen) {
+        log::warn!("preview GPU \"{name}\" is not available; picking automatically");
+    }
+    let picked = chosen.or_else(|| best(&|a| wants(p.backend, a))).or_else(|| best(&|_| true));
+    let mut names: Vec<String> = adapters.iter().map(|a| base(&a.name).to_string()).collect();
+    names.sort();
+    names.dedup();
+    let using = picked.map(|i| label(&adapters[i]));
+    if let Some(l) = &using {
+        log::info!("preview GPU: {l}");
+    }
+    *SEEN.lock() = (names, using);
+    picked
+}
+
+/// The GPU drawing the window, once one was picked.
+pub fn in_use() -> Option<String> {
+    SEEN.lock().1.clone()
+}
+
+/// Names of the GPUs there are.
+pub fn names() -> Vec<String> {
+    SEEN.lock().0.clone()
 }

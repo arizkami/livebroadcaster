@@ -118,20 +118,20 @@ impl SourceKind {
         }
     }
 
-    pub fn icon(&self) -> sphere_ui::Icon {
-        use sphere_ui::Icon;
+    pub fn icon(&self) -> &'static rune::Icon {
+        use crate::ui::icons;
         match self {
-            SourceKind::Color { .. } => Icon::Palette,
-            SourceKind::Image { .. } => Icon::Image,
-            SourceKind::Text(_) => Icon::Type,
-            SourceKind::Media(_) => Icon::Film,
-            SourceKind::Display { .. } => Icon::Monitor,
-            SourceKind::Window { .. } => Icon::AppWindow,
-            SourceKind::Camera { .. } => Icon::Camera,
-            SourceKind::AudioInput { .. } => Icon::Mic,
-            SourceKind::AudioOutput { .. } => Icon::Speaker,
-            SourceKind::AppAudio { .. } => Icon::AudioLines,
-            SourceKind::Browser(_) => Icon::Globe,
+            SourceKind::Color { .. } => &icons::PALETTE,
+            SourceKind::Image { .. } => &icons::IMAGE,
+            SourceKind::Text(_) => &icons::TYPE,
+            SourceKind::Media(_) => &icons::FILM,
+            SourceKind::Display { .. } => &icons::MONITOR,
+            SourceKind::Window { .. } => &icons::APP_WINDOW,
+            SourceKind::Camera { .. } => &icons::CAMERA,
+            SourceKind::AudioInput { .. } => &icons::MIC,
+            SourceKind::AudioOutput { .. } => &icons::SPEAKER,
+            SourceKind::AppAudio { .. } => &icons::AUDIO_LINES,
+            SourceKind::Browser(_) => &icons::GLOBE,
         }
     }
 
@@ -680,33 +680,33 @@ pub enum Appearance {
     Light,
 }
 
-/// Graphics API for the preview / UI renderer (wgpu backend).
+/// Graphics API the window and preview are drawn with.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum GpuBackend {
     #[default]
     Auto,
     Dx12,
     Vulkan,
+    /// Only in settings saved by older versions; treated as `Auto`.
     Gl,
 }
 
 impl GpuBackend {
     pub fn name(self) -> &'static str {
         match self {
-            GpuBackend::Auto => tr!("Auto"),
+            GpuBackend::Auto | GpuBackend::Gl => tr!("Auto"),
             GpuBackend::Dx12 => "DirectX 12",
             GpuBackend::Vulkan => "Vulkan",
-            GpuBackend::Gl => "OpenGL",
         }
     }
 
     /// Backends this operating system can actually present with.
     pub fn choices() -> &'static [GpuBackend] {
         if cfg!(windows) {
-            &[GpuBackend::Auto, GpuBackend::Dx12, GpuBackend::Vulkan, GpuBackend::Gl]
+            &[GpuBackend::Auto, GpuBackend::Dx12, GpuBackend::Vulkan]
         } else {
-            // Apple picks Metal under Auto. Vulkan and OpenGL stay selectable.
-            &[GpuBackend::Auto, GpuBackend::Vulkan, GpuBackend::Gl]
+            // Apple picks Metal under Auto.
+            &[GpuBackend::Auto, GpuBackend::Vulkan]
         }
     }
 }
@@ -714,7 +714,7 @@ impl GpuBackend {
 /// Which GPU draws the window and the preview (applied at start-up).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct PreviewSettings {
-    /// wgpu adapter name; `None` picks the fastest GPU that can present to the window.
+    /// The GPU's name; `None` picks the fastest GPU that can present to the window.
     pub adapter: Option<String>,
     pub backend: GpuBackend,
     /// Present on vertical blank (smooth, no tearing); off presents immediately.

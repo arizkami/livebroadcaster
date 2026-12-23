@@ -1,38 +1,33 @@
-//! The studio window, built on Sphere UI: title chrome (menus, program scene, Go Live /
-//! Record), a left sidebar (Scenes, Layers), the stage (preview + transition bar), a right
-//! sidebar (Audio / Properties / Health) and the status bar.
+//! The studio window, built with Rune and its stock components (rune-kit, neutral theme): the
+//! toolbar (program scene, Go Live / Record), a left sidebar (Scenes, Layers), the stage (preview
+//! and transition bar), a right sidebar (Audio / Properties / Health) and the status bar.
 
+mod dialogs;
+mod fields;
+pub mod icons;
 mod inspector;
+mod menus;
 mod mixer;
-#[cfg(windows)]
-mod native_menu;
-mod preview;
+mod screen;
 mod settings;
 mod sidebar;
+mod stage;
 
 use std::collections::HashMap;
 use std::sync::atomic::Ordering;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use eframe::egui::{self, RichText};
-use sphere_ui::{self as sui, Icon};
+use parking_lot::Mutex;
+use rune::{col, icon, row, text, App, AppHandle, AppSpec, CloseResponse, ColorScheme, Cx, El, KeyEvent, PointerPress, TextEdit, Tx, Waker};
+use rune_kit::shell::{PaneState, Reorder, SplitView, Toolbar};
+use rune_kit::{Badge, BadgeVariant, Button, ButtonVariant, ControlSize, Kit, MenubarState};
 
 use crate::engine::Engine;
 use crate::model::{Appearance, Id, SceneCollection, Settings};
 use crate::output::rtmp::StreamState;
-
-pub use preview::PreviewTexture;
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum RenameTarget {
-    Scene(Id),
-}
-
-pub(crate) struct Rename {
-    pub target: RenameTarget,
-    pub text: String,
-    pub focus: bool,
-}
+use fields::{Fields, Ui};
+use screen::{PreviewReport, Screen};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum RightTab {
@@ -47,7 +42,16 @@ pub(crate) struct Notice {
     pub at: Instant,
 }
 
-pub struct StudioApp {
+/// A right-click menu: where it was asked for, and what for.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum Context {
+    /// On a layer, or on the empty stage.
+    Layer(Option<Id>, PointerPress),
+    Scene(Id, PointerPress),
+}
+
+/// Everything the window shows.
+pub struct Studio {
     pub(crate) engine: Engine,
     pub(crate) col: SceneCollection,
     pub(crate) settings: Settings,
@@ -55,18 +59,24 @@ pub struct StudioApp {
     /// Source shown in the Properties tab (follows the selection; a mixer gear sets it too).
     pub(crate) inspect: Option<Id>,
     pub(crate) right_tab: RightTab,
-    pub(crate) preview: PreviewTexture,
+    pub(crate) fields: Fields,
     pub(crate) inspector: inspector::InspectorState,
-    pub(crate) rename: Option<Rename>,
+    /// The scene being renamed, and its new name.
+    pub(crate) rename: Option<(Id, TextEdit)>,
+    pub(crate) scene_order: Reorder,
     pub(crate) settings_dialog: Option<settings::SettingsDialog>,
     pub(crate) about_open: bool,
     pub(crate) confirm_exit: bool,
-    pub(crate) exit_now: bool,
+    pub(crate) context: Option<Context>,
     pub(crate) notices: Vec<Notice>,
-    pub(crate) drag: Option<preview::Drag>,
-    /// Smoothed meter level, peak hold and when the peak was set, per source (dB).
-    pub(crate) meters: HashMap<Id, (f32, f32, Instant)>,
-    pub(crate) master_meter: [(f32, f32, Instant); 2],
+    pub(crate) stage: stage::Stage,
+    pub(crate) meters: mixer::Meters,
+    menubar: MenubarState,
+    /// What the system's menu bar was last built for.
+    menu_shown: Option<menus::MenuKey>,
+    left: PaneState,
+    right: PaneState,
+    kits: [Kit; 2],
     saved_col: SceneCollection,
     changed_at: Option<Instant>,
     sys: sysinfo::System,
@@ -74,93 +84,110 @@ pub struct StudioApp {
     cpu_at: Instant,
     pub(crate) bitrate: (Instant, u64, f32),
     last_error_seen: Option<String>,
-    applied_theme: Option<Appearance>,
-    /// The interface language in effect (follows the settings, or the system).
-    applied_lang: Option<crate::i18n::Lang>,
-    /// The GPU drawing the window ("name · API · type") and every adapter wgpu offered.
-    pub(crate) gpu_label: String,
-    pub(crate) gpu_adapters: Vec<String>,
+    /// When the numbers on screen were last brought up to date.
+    refreshed: Instant,
+    pub(crate) report: Arc<Mutex<PreviewReport>>,
     /// Preview settings the window was created with (changes apply after a restart).
     pub(crate) preview_at_start: crate::model::PreviewSettings,
-    /// The Win32 menu bar (None elsewhere, or if it couldn't be built: egui menus then).
-    #[cfg(windows)]
-    native_menu: Option<native_menu::NativeMenu>,
+    app: Arc<Mutex<Option<AppHandle<Studio>>>>,
+    placement: Option<crate::config::Placement>,
+    finished: bool,
 }
 
-impl StudioApp {
-    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
-        let col = crate::config::load_collection();
-        let settings = crate::config::load_settings();
-        sui::install(&cc.egui_ctx, theme_kind(settings.appearance));
-        sui::set_translator(crate::i18n::t);
-        // egui only has the hover inspector in debug builds.
-        #[cfg(debug_assertions)]
-        if std::env::var_os("LB_DEBUG_UI").is_some() {
-            cc.egui_ctx.set_debug_on_hover(true);
-        }
-        // Composite on the window's GPU: the preview then shows the program texture directly.
-        let gpu = cc.wgpu_render_state.as_ref().map(|rs| {
-            let i = rs.adapter.get_info();
-            crate::gpu_compositor::Gpu { device: rs.device.clone(), queue: rs.queue.clone(), name: format!("{} · {:?}", i.name, i.backend) }
-        });
-        let engine = Engine::start(col.clone(), settings.clone(), gpu);
-        *engine.shared.repaint.lock() = Some(cc.egui_ctx.clone());
-        engine.shared.ui_paced.store(settings.preview.vsync, std::sync::atomic::Ordering::Relaxed);
-        let (gpu_label, gpu_adapters) = match &cc.wgpu_render_state {
-            Some(rs) => {
-                let i = rs.adapter.get_info();
-                let label = format!("{} · {:?} · {:?}", i.name, i.backend, i.device_type);
-                log::info!("preview GPU: {label}");
-                // OpenGL adds "/PCIe/SSE2" to the name: keep the GPU's own name.
-                let mut names: Vec<String> = rs.available_adapters.iter().map(|a| a.get_info().name.split('/').next().unwrap_or_default().trim().to_string()).collect();
-                names.dedup();
-                (label, names)
-            }
-            None => ("unknown".into(), Vec::new()),
-        };
+/// Run the window until it closes.
+pub fn run() {
+    let settings = crate::config::load_settings();
+    let preview = settings.preview.clone();
+    let (studio, handle) = Studio::new(crate::config::load_collection(), settings);
+    let screen = Screen::new(studio.engine.shared.clone(), studio.report.clone());
+    let scheme = color_scheme(studio.settings.appearance);
+    let mut spec = AppSpec::new("LiveBroadcaster", (1440.0, 900.0), || unreachable!("made by App::new_with"), view);
+    spec.min_size = Some((960.0, 600.0));
+    spec.setup = Some(|s: &mut Studio, waker: Waker| *s.engine.shared.repaint.lock() = Some(waker));
+    spec.poll = Some(Studio::poll);
+    spec.on_key = Some(Studio::on_key);
+    let vsync = preview.vsync;
+    let mut app = App::new_with(spec, move || studio)
+        .app_id("live-broadcaster")
+        .compositor(screen)
+        .gpu_adapter(move |adapters| crate::gpu::pick(&preview, adapters))
+        .vsync(vsync)
+        .color_scheme(scheme)
+        .on_close_request(|s: &mut Studio, _| s.ask_to_close())
+        .on_open_failed(|s: &mut Studio, reason, tx| s.open_failed(reason, tx))
+        .on_placement(|s: &mut Studio, p, _| {
+            s.placement = Some(crate::config::Placement::of(&p));
+            false
+        })
+        .on_close(|s: &mut Studio, _| s.finish())
+        .on_quit(|s: &mut Studio, _| s.finish());
+    app = match crate::config::load_placement() {
+        Some(p) => app.window_placement(p.into()),
+        None => app.centered(),
+    };
+    *handle.lock() = Some(app.handle());
+    if let Err(e) = rune::set_app_icon(include_bytes!("../../res/icon.png").as_slice()) {
+        log::warn!("window icon: {e}");
+    }
+    app.run();
+}
+
+fn color_scheme(a: Appearance) -> ColorScheme {
+    match a {
+        Appearance::Dark => ColorScheme::Dark,
+        Appearance::Light => ColorScheme::Light,
+    }
+}
+
+type Handle = Arc<Mutex<Option<AppHandle<Studio>>>>;
+
+impl Studio {
+    fn new(col: SceneCollection, settings: Settings) -> (Studio, Handle) {
+        let engine = Engine::start(col.clone(), settings.clone(), None);
+        engine.shared.ui_paced.store(settings.preview.vsync, Ordering::Relaxed);
         let mut sys = sysinfo::System::new();
         sys.refresh_cpu_usage();
         let now = Instant::now();
-        let preview_at_start = settings.preview.clone();
-        #[cfg(windows)]
-        let native_menu = native_menu::NativeMenu::install(cc);
-        #[cfg(windows)]
-        if let Some(m) = &native_menu {
-            m.set_theme(settings.appearance == Appearance::Dark, &sui::palette());
-        }
-        StudioApp {
+        let app = Handle::default();
+        crate::i18n::set_lang(language(&settings));
+        let studio = Studio {
             engine,
             saved_col: col.clone(),
             col,
-            applied_theme: Some(settings.appearance),
-            applied_lang: None,
+            preview_at_start: settings.preview.clone(),
             settings,
             selected_item: None,
             inspect: None,
             right_tab: RightTab::Audio,
-            preview: PreviewTexture::default(),
+            fields: Fields::default(),
             inspector: inspector::InspectorState::default(),
             rename: None,
+            scene_order: Reorder::default(),
             settings_dialog: None,
             about_open: false,
             confirm_exit: false,
-            exit_now: false,
+            context: None,
             notices: Vec::new(),
-            drag: None,
-            meters: HashMap::new(),
-            master_meter: [(-60.0, -60.0, now); 2],
+            stage: stage::Stage::default(),
+            meters: mixer::Meters::default(),
+            menubar: MenubarState::default(),
+            menu_shown: None,
+            left: PaneState::new(268.0).range(220.0, 420.0),
+            right: PaneState::new(340.0).range(300.0, 520.0),
+            kits: [Kit::neutral(false), Kit::neutral(true)],
             changed_at: None,
             sys,
             cpu: 0.0,
             cpu_at: now,
             bitrate: (now, 0, 0.0),
             last_error_seen: None,
-            gpu_label,
-            gpu_adapters,
-            preview_at_start,
-            #[cfg(windows)]
-            native_menu,
-        }
+            refreshed: now,
+            report: Arc::default(),
+            app: app.clone(),
+            placement: None,
+            finished: false,
+        };
+        (studio, app)
     }
 
     pub(crate) fn notify(&mut self, text: impl Into<String>, error: bool) {
@@ -179,8 +206,7 @@ impl StudioApp {
         self.selected_item = item;
         if let Some(src) = item.and_then(|i| self.item_source(i)) {
             if self.inspect != Some(src) {
-                self.inspect = Some(src);
-                self.inspector.devices_for = None;
+                self.inspect_source(src);
             }
         }
     }
@@ -191,9 +217,8 @@ impl StudioApp {
 
     /// Open a source's properties in the right sidebar.
     pub(crate) fn open_properties(&mut self, source: Id) {
-        self.inspect = Some(source);
+        self.inspect_source(source);
         self.right_tab = RightTab::Properties;
-        self.inspector.devices_for = None;
     }
 
     fn sync_engine(&mut self) {
@@ -208,7 +233,7 @@ impl StudioApp {
                 }
                 let Some(&(w, h)) = sizes.get(&item.source) else { continue };
                 if w as f32 > cw || h as f32 > ch {
-                    preview::fit_item(item, (w, h), (cw, ch));
+                    stage::fit_item(item, (w, h), (cw, ch));
                 } else {
                     item.scale = [1.0, 1.0];
                     item.pos = [((cw - w as f32) / 2.0).round(), ((ch - h as f32) / 2.0).round()];
@@ -245,6 +270,20 @@ impl StudioApp {
         }
     }
 
+    /// Take new settings: save them, and follow their language and theme.
+    pub(crate) fn apply_settings(&mut self, new: Settings, tx: &mut Tx) {
+        self.settings = new;
+        self.save_settings();
+        crate::i18n::set_lang(language(&self.settings));
+        tx.set_color_scheme(color_scheme(self.settings.appearance));
+    }
+
+    pub(crate) fn toggle_theme(&mut self, tx: &mut Tx) {
+        let mut new = self.settings.clone();
+        new.appearance = if new.appearance == Appearance::Dark { Appearance::Light } else { Appearance::Dark };
+        self.apply_settings(new, tx);
+    }
+
     // -- outputs ------------------------------------------------------------------------------
 
     pub(crate) fn toggle_stream(&mut self) {
@@ -277,8 +316,8 @@ impl StudioApp {
     fn poll_outputs(&mut self) {
         self.engine.outputs.poll();
         let err = self.engine.outputs.state.last_error.lock().clone();
-        if err.is_some() && err != self.last_error_seen {
-            self.notify(err.clone().unwrap(), true);
+        if let (Some(e), true) = (&err, err != self.last_error_seen) {
+            self.notify(e.clone(), true);
         }
         self.last_error_seen = err;
         let bytes = self.engine.outputs.state.stream.lock().as_ref().map(|s| s.bytes_sent.load(Ordering::Relaxed)).unwrap_or(0);
@@ -298,551 +337,191 @@ impl StudioApp {
         self.engine.outputs.state.stream.lock().as_ref().map(|s| s.state.lock().clone())
     }
 
-    // -- chrome -------------------------------------------------------------------------------
+    // -- the window's own events --------------------------------------------------------------
 
-    fn menus(&mut self, ui: &mut egui::Ui) {
-        let p = sui::palette();
-        // Frameless menu buttons (not `menu::bar`, which claims the whole row and would hide
-        // the title's centre slot).
-        ui.scope(|ui| {
-            ui.visuals_mut().button_frame = false;
-            ui.spacing_mut().button_padding = egui::vec2(6.0, 3.0);
-            ui.menu_button(RichText::new(tr!("File")).color(p.text_secondary), |ui| {
-                if sui::menu_item(ui, Some(Icon::FolderOpen), tr!("Show Recordings"), None).clicked() {
-                    let _ = open_path(&self.settings.output.record_path);
-                    ui.close_menu();
-                }
-                if sui::menu_item(ui, Some(Icon::Folder), tr!("Show Settings Folder"), None).clicked() {
-                    let _ = open_path(&crate::config::config_dir().to_string_lossy());
-                    ui.close_menu();
-                }
-                ui.separator();
-                if sui::menu_item(ui, Some(Icon::Settings), tr!("Settings…"), Some("Ctrl+,")).clicked() {
-                    self.open_settings();
-                    ui.close_menu();
-                }
-                ui.separator();
-                if sui::menu_item(ui, Some(Icon::Power), tr!("Exit"), None).clicked() {
-                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
-                    ui.close_menu();
-                }
-            });
-            ui.menu_button(RichText::new(tr!("Edit")).color(p.text_secondary), |ui| {
-                let sel = self.selected_item;
-                for (icon, label, action) in [
-                    (Icon::Maximize, tr!("Fit to Canvas"), preview::ItemAction::Fit),
-                    (Icon::Scan, tr!("Stretch to Canvas"), preview::ItemAction::Stretch),
-                    (Icon::Move, tr!("Center"), preview::ItemAction::Center),
-                    (Icon::RotateCcw, tr!("Reset Transform"), preview::ItemAction::Reset),
-                ] {
-                    if sui::menu_item_colored(ui, Some(icon), label, None, None, sel.is_some()).clicked() {
-                        self.item_action(sel.unwrap(), action);
-                        ui.close_menu();
-                    }
-                }
-                ui.separator();
-                if sui::menu_item_colored(ui, Some(Icon::Trash2), tr!("Remove Layer"), Some("Del"), None, sel.is_some()).clicked() {
-                    self.item_action(sel.unwrap(), preview::ItemAction::Remove);
-                    ui.close_menu();
-                }
-            });
-            ui.menu_button(RichText::new(tr!("Scenes")).color(p.text_secondary), |ui| {
-                if sui::menu_item(ui, Some(Icon::Plus), tr!("New Scene"), None).clicked() {
-                    let id = self.col.add_scene(tr!("Scene"));
-                    self.col.current_scene = id;
-                    ui.close_menu();
-                }
-                if sui::menu_item(ui, Some(Icon::Save), tr!("Save Now"), Some("Ctrl+S")).clicked() {
-                    self.save_collection();
-                    self.notify(tr!("Scenes saved"), false);
-                    ui.close_menu();
-                }
-                ui.separator();
-                if sui::menu_item(ui, Some(Icon::Share), tr!("Export Collection…"), None).clicked() {
-                    ui.close_menu();
-                    self.export_collection();
-                }
-                if sui::menu_item(ui, Some(Icon::Import), tr!("Import Collection…"), None).clicked() {
-                    ui.close_menu();
-                    self.import_collection();
-                }
-            });
-            ui.menu_button(RichText::new(tr!("View")).color(p.text_secondary), |ui| {
-                for (tab, icon, label) in [(RightTab::Audio, Icon::AudioLines, tr!("Audio")), (RightTab::Properties, Icon::SlidersHorizontal, tr!("Properties")), (RightTab::Health, Icon::Activity, tr!("Health"))] {
-                    if sui::menu_item(ui, Some(icon), label, None).clicked() {
-                        self.right_tab = tab;
-                        ui.close_menu();
-                    }
-                }
-                ui.separator();
-                let (icon, label) = if self.settings.appearance == Appearance::Dark { (Icon::Sun, tr!("Light Theme")) } else { (Icon::Moon, tr!("Dark Theme")) };
-                if sui::menu_item(ui, Some(icon), label, None).clicked() {
-                    self.settings.appearance = if self.settings.appearance == Appearance::Dark { Appearance::Light } else { Appearance::Dark };
-                    self.save_settings();
-                    ui.close_menu();
-                }
-            });
-            ui.menu_button(RichText::new(tr!("Help")).color(p.text_secondary), |ui| {
-                if sui::menu_item(ui, Some(Icon::Info), tr!("About LiveBroadcaster"), None).clicked() {
-                    self.about_open = true;
-                    ui.close_menu();
-                }
-            });
-        });
-    }
-
-    fn export_collection(&mut self) {
-        if let Some(p) = rfd::FileDialog::new().add_filter("Scene collection", &["json"]).set_file_name("scenes.json").save_file() {
-            match serde_json::to_string_pretty(&self.col).map_err(|e| e.to_string()).and_then(|t| std::fs::write(&p, t).map_err(|e| e.to_string())) {
-                Ok(()) => self.notify(trf!("Exported to {path}", path = p.display()), false),
-                Err(e) => self.notify(trf!("Export failed: {e}", e), true),
-            }
-        }
-    }
-
-    fn import_collection(&mut self) {
-        if let Some(p) = rfd::FileDialog::new().add_filter("Scene collection", &["json"]).pick_file() {
-            match std::fs::read_to_string(&p).map_err(|e| e.to_string()).and_then(|t| serde_json::from_str::<SceneCollection>(&t).map_err(|e| e.to_string())) {
-                Ok(mut c) => {
-                    c.repair();
-                    self.col = c;
-                    self.selected_item = None;
-                    self.notify(tr!("Scene collection imported"), false);
-                }
-                Err(e) => self.notify(trf!("Import failed: {e}", e), true),
-            }
-        }
-    }
-
-    fn chrome(&mut self, ctx: &egui::Context) {
-        let p = sui::palette();
-        let scene_name = self.col.scene(self.col.current_scene).map(|s| s.name.clone()).unwrap_or_default();
-        let mut stream_click = false;
-        let mut rec_click = false;
-        let mut settings_click = false;
-        let state = self.stream_state();
-        let live_for = self.engine.outputs.state.stream.lock().as_ref().and_then(|s| *s.live_since.lock()).map(|t| t.elapsed());
-        let rec_for = self.engine.outputs.state.recording.lock().as_ref().map(|r| r.since.elapsed());
-        let native = self.has_native_menu();
-        let mut this = Some(self);
-        sui::chrome_row(
-            ctx,
-            !native,
-            |ui| {
-                ui.add_space(sui::space::TIGHT);
-                sui::icons::icon(ui, Icon::RadioTower, 16.0, p.accent_primary);
-                if native {
-                    return;
-                }
-                ui.label(RichText::new(tr!("LiveBroadcaster")).font(sui::semibold(sui::typography::UI_SM)).color(p.text_primary));
-                ui.add_space(sui::space::BASE);
-                if let Some(app) = this.as_mut() {
-                    app.menus(ui);
-                }
-            },
-            |ui| {
-                // Centre the chip + name within the slot.
-                let p2 = sui::palette();
-                let name_w = ui.painter().layout_no_wrap(scene_name.clone(), sui::semibold(sui::typography::UI_SM), p2.text_primary).size().x;
-                let total = name_w + 96.0;
-                ui.add_space(((ui.available_width() - total) / 2.0).max(0.0));
-                ui.horizontal(|ui| {
-                    let (txt, color) = match &state {
-                        Some(StreamState::Live) => (tr!("ON AIR"), p.status_error),
-                        Some(StreamState::Connecting) | Some(StreamState::Reconnecting { .. }) => (tr!("CONNECTING"), p.status_warning),
-                        _ => (tr!("PROGRAM"), p.text_muted),
-                    };
-                    let style = if matches!(state, Some(StreamState::Live)) { sui::ChipStyle::Solid } else { sui::ChipStyle::Soft };
-                    sui::chip(ui, txt, color, style, None, true);
-                    ui.label(RichText::new(&scene_name).font(sui::semibold(sui::typography::UI_SM)).color(p.text_primary));
-                });
-            },
-            |ui| {
-                if ui.add(sui::IconButton::new(Icon::Settings).tooltip(tr!("Settings"))).clicked() {
-                    settings_click = true;
-                }
-                sui::vdivider(ui, 18.0);
-                let h = sui::size::DEFAULT + 4.0;
-                let live_btn = match &state {
-                    Some(StreamState::Live) => sui::Button::danger(trf!("End  {time}", time = hms(live_for.unwrap_or_default()))).icon(Icon::CircleStop),
-                    Some(StreamState::Connecting) => sui::Button::new(tr!("Connecting…")).icon(Icon::Wifi).selected(true),
-                    Some(StreamState::Reconnecting { attempt }) => sui::Button::new(trf!("Reconnecting #{attempt}", attempt)).icon(Icon::RefreshCw).selected(true),
-                    _ => sui::Button::primary(tr!("Go Live")).icon(Icon::Radio),
-                };
-                if ui.add(live_btn.height(h).min_width(104.0)).clicked() {
-                    stream_click = true;
-                }
-                let rec_btn = match rec_for {
-                    Some(d) => sui::Button::new(trf!("Stop  {time}", time = hms(d))).icon(Icon::Square).selected(true),
-                    None => sui::Button::new(tr!("Record")).icon(Icon::CircleDot),
-                };
-                if ui.add(rec_btn.height(h).min_width(92.0)).clicked() {
-                    rec_click = true;
-                }
-            },
-        );
-        let app = this.take().unwrap();
-        if stream_click {
-            app.toggle_stream();
-        }
-        if rec_click {
-            app.toggle_recording();
-        }
-        if settings_click {
-            app.open_settings();
-        }
-    }
-
-    fn status(&mut self, ctx: &egui::Context) {
-        let p = sui::palette();
-        self.notices.retain(|n| n.at.elapsed() < Duration::from_secs(if n.error { 12 } else { 6 }));
-        let notice = self.notices.last().map(|n| (n.text.clone(), n.error));
-        let st = &self.engine.shared.stats;
-        let fps = st.fps.get();
-        let render = st.render_ms.get();
-        let out_active = self.engine.outputs.active();
-        let enc_ms = self.engine.outputs.state.encode_ms.get();
-        let skipped = self.engine.shared.taps.skipped_frames.load(Ordering::Relaxed);
-        let stream = self.engine.outputs.state.stream.lock().clone();
-        let kbps = self.bitrate.2;
-        let cpu = self.cpu;
-        let target_fps = self.settings.video.fps;
-        sui::status_bar(
-            ctx,
-            |ui| match &notice {
-                Some((t, err)) => {
-                    let (icon, c) = if *err { (Icon::TriangleAlert, p.status_error) } else { (Icon::Info, p.statusbar_text) };
-                    sui::status_item(ui, Some(icon), t, Some(c));
-                }
-                None => {
-                    sui::status_item(ui, Some(Icon::Check), tr!("Ready"), Some(p.statusbar_text_muted));
-                }
-            },
-            |ui| {
-                let fps_c = if fps + 0.5 < target_fps as f32 { Some(p.status_warning) } else { None };
-                sui::status_item(ui, Some(Icon::Gauge), &format!("{fps:.1} / {target_fps} fps"), fps_c);
-                sui::status_item(ui, Some(Icon::Timer), &format!("{render:.1} ms"), None);
-                sui::status_item(ui, Some(Icon::Cpu), &format!("CPU {cpu:.0}%"), None);
-                if out_active {
-                    let c = if skipped > 0 { Some(p.status_warning) } else { None };
-                    sui::status_item(ui, Some(Icon::Activity), &trf!("enc {ms} ms · lag {skipped}", ms = format!("{enc_ms:.1}"), skipped), c);
-                }
-                if let Some(s) = &stream {
-                    let dropped = s.frames_dropped.load(Ordering::Relaxed);
-                    let c = if dropped > 0 { Some(p.status_warning) } else { Some(p.status_success) };
-                    sui::status_item(ui, Some(Icon::Upload), &trf!("{kbps} kb/s · dropped {dropped}", kbps = format!("{kbps:.0}"), dropped), c);
-                }
-            },
-        );
-    }
-
-    fn about_window(&mut self, ctx: &egui::Context) {
-        if !self.about_open {
-            return;
-        }
-        let p = sui::palette();
-        let mut close = false;
-        egui::Window::new("about")
-            .title_bar(false)
-            .resizable(false)
-            .collapsible(false)
-            .frame(sui::dialog_frame())
-            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
-            .show(ctx, |ui| {
-                ui.set_width(400.0);
-                close = sui::dialog_header(ui, Icon::RadioTower, tr!("About LiveBroadcaster"));
-                ui.label(RichText::new(trf!("Version {version}", version = env!("CARGO_PKG_VERSION"))).color(p.text_muted));
-                ui.add_space(sui::space::BASE);
-                for (icon, text) in [
-                    (Icon::Film, tr!("Decode, H.264 / AAC encode and MP4 / MOV mux: MediaKit Foundation (MKFF)")),
-                    (Icon::LayoutDashboard, tr!("Interface: Sphere UI (Futureboard design system) on egui / wgpu")),
-                    (Icon::Radio, tr!("Output: RTMP / RTMPS — YouTube, Twitch, Facebook, Kick, custom")),
-                    (Icon::Monitor, if cfg!(windows) {
-                        tr!("Capture: DXGI displays, windows, Media Foundation cameras, WASAPI audio")
-                    } else {
-                        tr!("Capture: media files, images, text, microphones and system playback (screen, window and camera capture need Windows)")
-                    }),
-                    (Icon::Sparkles, tr!("Icons: Lucide (ISC)")),
-                ] {
-                    ui.horizontal(|ui| {
-                        sui::icons::icon(ui, icon, 14.0, p.text_muted);
-                        ui.label(RichText::new(text).color(p.text_secondary));
-                    });
-                }
-                ui.add_space(sui::space::LOOSE);
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.add(sui::Button::primary(tr!("Close")).min_width(80.0)).clicked() {
-                        close = true;
-                    }
-                });
-            });
-        if close {
-            self.about_open = false;
-        }
-    }
-
-    fn exit_dialog(&mut self, ctx: &egui::Context) {
-        if !self.confirm_exit {
-            return;
-        }
-        let p = sui::palette();
-        sui::scrim(ctx);
-        egui::Window::new("confirm-exit")
-            .title_bar(false)
-            .resizable(false)
-            .collapsible(false)
-            .frame(sui::dialog_frame())
-            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
-            .order(egui::Order::Foreground)
-            .show(ctx, |ui| {
-                ui.set_width(360.0);
-                if sui::dialog_header(ui, Icon::TriangleAlert, tr!("You're still on air")) {
-                    self.confirm_exit = false;
-                }
-                ui.label(RichText::new(tr!("Streaming or recording is running. Stop everything and quit?")).color(p.text_secondary));
-                ui.add_space(sui::space::LOOSE);
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.add(sui::Button::danger(tr!("Stop and Quit")).icon(Icon::Power)).clicked() {
-                        self.engine.outputs.stop_all();
-                        self.exit_now = true;
-                        self.confirm_exit = false;
-                        ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
-                    }
-                    if ui.add(sui::Button::new(tr!("Keep Running"))).clicked() {
-                        self.confirm_exit = false;
-                    }
-                });
-            });
-    }
-
-    fn has_native_menu(&self) -> bool {
-        #[cfg(windows)]
-        {
-            self.native_menu.is_some()
-        }
-        #[cfg(not(windows))]
-        {
-            false
-        }
-    }
-
-    /// Run what was picked in the Win32 menu, and keep its items in step with the app.
-    #[cfg(windows)]
-    fn native_menu_frame(&mut self, ctx: &egui::Context) {
-        use native_menu::MenuCmd as M;
-        let Some(menu) = self.native_menu.as_mut() else { return };
-        menu.follow_language();
-        let cmds = menu.take_commands();
-        // State first (labels / enabled / checks), then act.
-        let streaming = self.engine.outputs.is_streaming();
-        let recording = self.engine.outputs.is_recording();
-        let sel = self.selected_item.is_some();
-        let dark = self.settings.appearance == Appearance::Dark;
-        let tab = self.right_tab;
-        let menu = self.native_menu.as_mut().unwrap();
-        menu.set_label(M::ToggleStream, if streaming { tr!("End &Stream") } else { tr!("&Go Live") });
-        menu.set_label(M::ToggleRecord, if recording { tr!("Stop &Recording") } else { tr!("Start &Recording") });
-        for c in [M::Fit, M::Stretch, M::Center, M::ResetTransform, M::RemoveLayer] {
-            menu.set_enabled(c, sel);
-        }
-        menu.set_checked(M::ViewAudio, tab == RightTab::Audio);
-        menu.set_checked(M::ViewProperties, tab == RightTab::Properties);
-        menu.set_checked(M::ViewHealth, tab == RightTab::Health);
-        menu.set_checked(M::DarkTheme, dark);
-        for c in cmds {
-            let item = self.selected_item;
-            match c {
-                M::ToggleStream => self.toggle_stream(),
-                M::ToggleRecord => self.toggle_recording(),
-                M::ShowRecordings => {
-                    let _ = open_path(&self.settings.output.record_path);
-                }
-                M::ShowSettingsFolder => {
-                    let _ = open_path(&crate::config::config_dir().to_string_lossy());
-                }
-                M::Settings => self.open_settings(),
-                M::Exit => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
-                M::Fit | M::Stretch | M::Center | M::ResetTransform | M::RemoveLayer => {
-                    if let Some(id) = item {
-                        let a = match c {
-                            M::Fit => preview::ItemAction::Fit,
-                            M::Stretch => preview::ItemAction::Stretch,
-                            M::Center => preview::ItemAction::Center,
-                            M::ResetTransform => preview::ItemAction::Reset,
-                            _ => preview::ItemAction::Remove,
-                        };
-                        self.item_action(id, a);
-                    }
-                }
-                M::NewScene => {
-                    let id = self.col.add_scene(tr!("Scene"));
-                    self.col.current_scene = id;
-                    self.select_item(None);
-                }
-                M::SaveScenes => {
-                    self.save_collection();
-                    self.notify(tr!("Scenes saved"), false);
-                }
-                M::ExportScenes => self.export_collection(),
-                M::ImportScenes => self.import_collection(),
-                M::ViewAudio => self.right_tab = RightTab::Audio,
-                M::ViewProperties => self.right_tab = RightTab::Properties,
-                M::ViewHealth => self.right_tab = RightTab::Health,
-                M::DarkTheme => {
-                    self.settings.appearance = if dark { Appearance::Light } else { Appearance::Dark };
-                    self.save_settings();
-                }
-                M::About => self.about_open = true,
-            }
-        }
-    }
-
-    #[cfg(not(windows))]
-    fn native_menu_frame(&mut self, _ctx: &egui::Context) {}
-
-    fn shortcuts(&mut self, ctx: &egui::Context) {
-        if ctx.wants_keyboard_input() {
-            return;
-        }
-        let (save, settings) = ctx.input_mut(|i| (i.consume_key(egui::Modifiers::COMMAND, egui::Key::S), i.consume_key(egui::Modifiers::COMMAND, egui::Key::Comma)));
-        if save {
-            self.save_collection();
-            self.notify(tr!("Scenes saved"), false);
-        }
-        if settings {
-            self.open_settings();
-        }
-    }
-}
-
-fn theme_kind(a: Appearance) -> sui::ThemeKind {
-    match a {
-        Appearance::Dark => sui::ThemeKind::Dark,
-        Appearance::Light => sui::ThemeKind::Light,
-    }
-}
-
-impl eframe::App for StudioApp {
-    fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
-        let frame_start = Instant::now();
-        let lang = self.settings.language.unwrap_or_else(system_lang);
-        if self.applied_lang != Some(lang) {
-            crate::i18n::set_lang(lang);
-            let han = if lang == crate::i18n::Lang::Ja { sui::fonts::HanPreference::Japanese } else { sui::fonts::HanPreference::Chinese };
-            sui::fonts::install_for(ctx, han);
-            self.applied_lang = Some(lang);
-        }
-        if self.applied_theme != Some(self.settings.appearance) {
-            sui::install(ctx, theme_kind(self.settings.appearance));
-            self.applied_theme = Some(self.settings.appearance);
-            #[cfg(windows)]
-            if let Some(m) = &self.native_menu {
-                m.set_theme(self.settings.appearance == Appearance::Dark, &sui::palette());
-            }
-        }
-        if ctx.input(|i| i.viewport().close_requested()) && !self.exit_now && self.engine.outputs.active() {
-            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            self.confirm_exit = true;
-        }
-        if !self.has_native_menu() {
-            sui::window_resize(ctx);
-        }
-        self.native_menu_frame(ctx);
-        self.shortcuts(ctx);
+    /// Before every frame. True when what is on screen has to be rebuilt.
+    fn poll(&mut self, _seconds: f64, tx: &mut Tx) -> bool {
         self.poll_outputs();
-        self.preview.update(frame, &self.engine.shared);
-        let p = sui::palette();
-
-        self.chrome(ctx);
-        self.status(ctx);
-        let side = egui::Frame::new().fill(p.surface_window).inner_margin(egui::Margin::same(sui::space::BASE as i8));
-        egui::SidePanel::left("left")
-            .resizable(true)
-            .default_width(268.0)
-            .width_range(220.0..=420.0)
-            .frame(side)
-            .show_separator_line(false)
-            .show(ctx, |ui| self.left_sidebar(ui));
-        egui::SidePanel::right("right")
-            .resizable(true)
-            .default_width(330.0)
-            .width_range(280.0..=520.0)
-            .frame(side)
-            .show_separator_line(false)
-            .show(ctx, |ui| self.right_sidebar(ui));
-        egui::CentralPanel::default()
-            .frame(egui::Frame::new().fill(p.surface_window).inner_margin(egui::Margin { left: 0, right: 0, top: sui::space::BASE as i8, bottom: sui::space::BASE as i8 }))
-            .show(ctx, |ui| self.stage(ui));
-
-        self.settings_window(ctx);
-        self.about_window(ctx);
-        self.exit_dialog(ctx);
-        if !self.has_native_menu() {
-            sui::window_outline(ctx);
-        }
-
+        let before = self.notices.len();
+        self.notices.retain(|n| n.at.elapsed() < Duration::from_secs(if n.error { 12 } else { 6 }));
+        self.poll_devices();
         self.sync_engine();
-        if self.preview_at_start.vsync {
-            // Redraw every vsync and show the newest program frame each time.
-            ctx.request_repaint();
-        } else {
-            ctx.request_repaint_after(Duration::from_millis(50));
+        self.sync_menu();
+        self.move_meters();
+        // Numbers and timers: a few times a second is as fast as anyone reads them.
+        let stale = self.refreshed.elapsed() >= Duration::from_millis(250);
+        if stale {
+            self.refreshed = Instant::now();
         }
-        self.preview.stats.ui_frame(frame_start.elapsed().as_secs_f32() * 1000.0);
+        // Keep the clock going when nothing else redraws the window.
+        tx.wake_after(Duration::from_millis(250));
+        stale || before != self.notices.len()
     }
 
-    fn on_exit(&mut self) {
+    /// Give the system's menu bar (where there is one) the menus as they are now.
+    fn sync_menu(&mut self) {
+        let key = menus::MenuKey::of(self);
+        if self.menu_shown.as_ref() == Some(&key) {
+            return;
+        }
+        if let Some(app) = self.app.lock().clone() {
+            // "Unsupported" is what systems without a menu bar answer: the window has its own.
+            if let Err(e) = app.set_menu(menus::items(self)) {
+                log::debug!("menu bar: {e:?}");
+            }
+        }
+        self.menu_shown = Some(key);
+    }
+
+    fn on_key(&mut self, e: &KeyEvent, tx: &mut Tx) -> bool {
+        !tx.text_focused() && self.stage.hovered && self.stage_key(e)
+    }
+
+    fn ask_to_close(&mut self) -> CloseResponse {
+        if self.engine.outputs.active() {
+            self.confirm_exit = true;
+            return CloseResponse::Defer;
+        }
+        CloseResponse::Close
+    }
+
+    /// The window is going, one way or another: save, and stop everything.
+    fn finish(&mut self) {
+        if std::mem::replace(&mut self.finished, true) {
+            return;
+        }
         self.save_collection();
         let _ = crate::config::save_settings(&self.settings);
+        if let Some(p) = self.placement {
+            crate::config::save_placement(&p);
+        }
         self.engine.shutdown();
+        // The sources (and their browsers) are gone with the engine.
+        #[cfg(feature = "browser")]
+        crate::sources::browser::shutdown();
+    }
+
+    /// A GPU / API that can't drive this window must not lock the user out: go back to automatic
+    /// selection, save that, and start again.
+    fn open_failed(&mut self, reason: &str, tx: &mut Tx) {
+        let auto = crate::model::PreviewSettings { vsync: self.settings.preview.vsync, ..Default::default() };
+        if self.settings.preview == auto {
+            log::error!("could not open the window: {reason}");
+            return;
+        }
+        log::error!("could not open the window with preview GPU {:?} / {:?}: {reason}; falling back to Auto", self.settings.preview.adapter, self.settings.preview.backend);
+        self.settings.preview = auto;
+        let _ = crate::config::save_settings(&self.settings);
+        tx.relaunch();
+    }
+
+    pub(crate) fn kit(&self) -> &Kit {
+        &self.kits[(self.settings.appearance == Appearance::Dark) as usize]
+    }
+}
+
+/// The interface language: the one chosen, or the system's (read once).
+fn language(s: &Settings) -> crate::i18n::Lang {
+    static SYSTEM: std::sync::OnceLock<crate::i18n::Lang> = std::sync::OnceLock::new();
+    s.language.unwrap_or_else(|| *SYSTEM.get_or_init(crate::i18n::Lang::system))
+}
+
+// -- view -----------------------------------------------------------------------------------------
+
+fn view(s: &Studio, cx: &mut Cx<Studio>) -> El {
+    let mut u = Ui { k: s.kit(), layer: Vec::new() };
+    let menu = rune_kit::native_menu_bar("menubar", &menus::items(s), &s.menubar, |s: &mut Studio| &mut s.menubar, cx, u.k, &mut u.layer);
+    let stage = s.stage_view(&mut u);
+    let left = s.left_sidebar(&mut u);
+    let right = s.right_sidebar(&mut u);
+    let split = SplitView::new(stage)
+        .titlebar(false)
+        .sidebar(&s.left, |s: &mut Studio| &mut s.left, left)
+        .inspector(&s.right, |s: &mut Studio| &mut s.right, right)
+        .toolbar(s.toolbar(&u))
+        .grip_labels(tr!("Scenes"), tr!("Properties"))
+        .reduced_motion(cx.is_reduced_motion())
+        .build(u.k);
+    let mut body = col().w_full().h_full();
+    if let Some(m) = menu {
+        body = body.child(row().w_full().h(32.0).px(6.0).center_y().border_sides([0.0, 0.0, 1.0, 0.0], u.k.c.border_weak).child(m));
+    }
+    body = body.child(row().w_full().grow(1.0).min_h(0.0).child(split)).child(s.status(&u));
+    s.context_menus(&mut u);
+    s.settings_view(&mut u);
+    s.dialogs(&mut u);
+    rune_kit::root(body.fill(u.k.c.bg_base), u.layer)
+}
+
+impl Studio {
+    /// What is on air, Settings, Go Live and Record.
+    fn toolbar(&self, u: &Ui) -> Toolbar {
+        let k = u.k;
+        let state = self.stream_state();
+        let (label, variant) = match &state {
+            Some(StreamState::Live) => (tr!("ON AIR"), BadgeVariant::Danger),
+            Some(StreamState::Connecting) | Some(StreamState::Reconnecting { .. }) => (tr!("CONNECTING"), BadgeVariant::Warning),
+            _ => (tr!("PROGRAM"), BadgeVariant::Neutral),
+        };
+        let name = self.col.scene(self.col.current_scene).map(|s| s.name.clone()).unwrap_or_default();
+        let program = row().gap(8.0).center_y().children([Badge::new(label).variant(variant).build(k), text(name).font(k.ty.ui_medium).color(k.c.text_base).truncate()]);
+
+        let live_for = self.engine.outputs.state.stream.lock().as_ref().and_then(|s| *s.live_since.lock()).map(|t| t.elapsed());
+        let live = match &state {
+            Some(StreamState::Live) => fields::button(&trf!("End  {time}", time = hms(live_for.unwrap_or_default())), &icons::CIRCLE_STOP, ButtonVariant::Danger),
+            Some(StreamState::Connecting) => fields::button(tr!("Connecting…"), &icons::WIFI, ButtonVariant::Neutral).pressed(true),
+            Some(StreamState::Reconnecting { attempt }) => fields::button(&trf!("Reconnecting #{attempt}", attempt), &icons::REFRESH_CW, ButtonVariant::Neutral).pressed(true),
+            _ => fields::button(tr!("Go Live"), &icons::RADIO, ButtonVariant::Contrast),
+        };
+        let rec_for = self.engine.outputs.state.recording.lock().as_ref().map(|r| r.since.elapsed());
+        let record: Button = match rec_for {
+            Some(d) => fields::button(&trf!("Stop  {time}", time = hms(d)), &icons::SQUARE, ButtonVariant::Danger),
+            None => fields::button(tr!("Record"), &icons::CIRCLE_DOT, ButtonVariant::Neutral),
+        };
+        let actions = row().gap(8.0).center_y().children([
+            fields::tool(&icons::SETTINGS, tr!("Settings")).on_press(|s: &mut Studio| s.open_settings()).build(k).key("open-settings"),
+            live.control_size(ControlSize::Regular).on_press(|s: &mut Studio| s.toggle_stream()).build(k).key("go-live"),
+            record.control_size(ControlSize::Regular).on_press(|s: &mut Studio| s.toggle_recording()).build(k).key("record"),
+        ]);
+        Toolbar::new().leading(program).trailing(actions)
+    }
+
+    fn status(&self, u: &Ui) -> El {
+        let c = &u.k.c;
+        let item = |i: &'static rune::Icon, t: String, tint: Option<rune::Color>| {
+            let ink = tint.unwrap_or(c.text_muted);
+            row().gap(5.0).center_y().children([icon(i, 12.0).color(ink), text(t).font(u.k.ty.text_xsmall).color(ink).truncate()])
+        };
+        let message = match self.notices.last() {
+            Some(n) if n.error => item(&icons::TRIANGLE_ALERT, n.text.clone(), Some(c.danger.fg)),
+            Some(n) => item(&icons::INFO, n.text.clone(), Some(c.text_base)),
+            None => item(&icons::CHECK, tr!("Ready").into(), None),
+        };
+        let stats = &self.engine.shared.stats;
+        let (fps, target) = (stats.fps.get(), self.settings.video.fps);
+        let mut items = vec![
+            item(&icons::GAUGE, format!("{fps:.1} / {target} fps"), (fps + 0.5 < target as f32).then_some(c.warning.fg)),
+            item(&icons::TIMER, format!("{:.1} ms", stats.render_ms.get()), None),
+            item(&icons::CPU, format!("CPU {:.0}%", self.cpu), None),
+        ];
+        if self.engine.outputs.active() {
+            let skipped = self.engine.shared.taps.skipped_frames.load(Ordering::Relaxed);
+            let ms = format!("{:.1}", self.engine.outputs.state.encode_ms.get());
+            items.push(item(&icons::ACTIVITY, trf!("enc {ms} ms · lag {skipped}", ms, skipped), (skipped > 0).then_some(c.warning.fg)));
+        }
+        if let Some(s) = self.engine.outputs.state.stream.lock().as_ref() {
+            let dropped = s.frames_dropped.load(Ordering::Relaxed);
+            let kbps = format!("{:.0}", self.bitrate.2);
+            items.push(item(&icons::UPLOAD, trf!("{kbps} kb/s · dropped {dropped}", kbps, dropped), Some(if dropped > 0 { c.warning.fg } else { c.success.fg })));
+        }
+        row().w_full().h(26.0).px(12.0).gap(16.0).center_y().border_sides([1.0, 0.0, 0.0, 0.0], c.border_weak).children([
+            row().key("message").grow(1.0).min_w(0.0).live_region(rune::LiveRegion::Polite).child(message),
+            row().key("numbers").gap(16.0).center_y().children(items),
+        ])
     }
 }
 
 pub(crate) fn hms(d: Duration) -> String {
     let s = d.as_secs();
     format!("{:02}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60)
-}
-
-pub(crate) fn open_path(path: &str) -> std::io::Result<()> {
-    #[cfg(windows)]
-    {
-        std::process::Command::new("explorer").arg(path).spawn().map(|_| ())
-    }
-    #[cfg(target_os = "macos")]
-    {
-        std::process::Command::new("open").arg(path).spawn().map(|_| ())
-    }
-    #[cfg(all(unix, not(target_os = "macos")))]
-    {
-        std::process::Command::new("xdg-open").arg(path).spawn().map(|_| ())
-    }
-}
-
-/// The window icon: a broadcast mark in the Sphere accent on a rounded tile.
-pub fn app_icon() -> egui::IconData {
-    let (w, h) = (64u32, 64u32);
-    let mut rgba = vec![0u8; (w * h * 4) as usize];
-    let accent = [0x4Du8, 0x9C, 0xF8];
-    for y in 0..h {
-        for x in 0..w {
-            let i = ((y * w + x) * 4) as usize;
-            let (fx, fy) = (x as f32 + 0.5, y as f32 + 0.5);
-            let (dx, dy) = ((fx - 32.0).abs() - 20.0, (fy - 32.0).abs() - 20.0);
-            let out = (dx.max(0.0).powi(2) + dy.max(0.0).powi(2)).sqrt() + dx.max(dy).min(0.0) - 10.0;
-            let tile = (0.5 - out).clamp(0.0, 1.0);
-            let d = ((fx - 32.0).powi(2) + (fy - 32.0).powi(2)).sqrt();
-            let ring = |r: f32| (1.6 - (d - r).abs()).clamp(0.0, 1.0);
-            let side = (fx - 32.0).abs() > (fy - 32.0).abs() * 0.6;
-            let glyph = (5.5 - d).clamp(0.0, 1.0).max(if side { ring(12.0).max(ring(19.0)) } else { 0.0 });
-            let mix = |c: u8| (c as f32 * (1.0 - glyph) + 255.0 * glyph) as u8;
-            rgba[i..i + 4].copy_from_slice(&[mix(accent[0]), mix(accent[1]), mix(accent[2]), (tile * 255.0) as u8]);
-        }
-    }
-    egui::IconData { rgba, width: w, height: h }
-}
-
-/// The system language (read once).
-fn system_lang() -> crate::i18n::Lang {
-    static L: std::sync::OnceLock<crate::i18n::Lang> = std::sync::OnceLock::new();
-    *L.get_or_init(crate::i18n::Lang::system)
 }

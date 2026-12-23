@@ -1,8 +1,10 @@
 # LiveBroadcaster
 
-A live streaming and recording studio in Rust: egui / wgpu UI in the Futureboard **Sphere UI**
-design system, with media decode, H.264 / AAC encode and MP4 / MOV mux by **MediaKit Foundation
-(MKFF)** — no FFmpeg.
+A live streaming and recording studio in Rust: a GPU-drawn interface on
+[**Rune**](https://github.com/arizkami/rune) with its stock components (`rune-kit`), and media
+decode, H.264 / AAC encode and MP4 / MOV mux by **MediaKit Foundation (MKFF)** — no FFmpeg.
+
+![LiveBroadcaster](docs/screenshot.jpg)
 
 ```sh
 cargo run --release
@@ -22,13 +24,13 @@ build tools**. `cargo build --no-default-features` leaves the browser source out
 | Audio | 48 kHz mixer, per-source fader / mute, meters with peak hold, master bus, monitoring (per source: output only / monitor + output / monitor only, on a chosen playback device — browser sources are heard by default), adaptive jitter buffers |
 | Encode | GPU H.264 — NVIDIA NVENC, Intel Quick Sync, AMD AMF (MKFF `mkff-hwenc`) — or MKFF software H.264; Auto picks a GPU and falls back to software |
 | Output | One shared H.264 + AAC encoder → RTMP / RTMPS (YouTube, Twitch, Facebook, Kick, custom; reconnect, congestion drop) and recording (fragmented MP4, MP4, MOV) |
-| Compositor | On the GPU (the window's wgpu device): sources uploaded only when they change, alpha-weighted bilinear + mips (same rules as the CPU blitter), the preview draws the program texture directly, encoders get NV12 converted on the GPU and read back asynchronously. CPU compositor as the fallback (`LB_CPU_COMPOSITOR=1`) |
-| Preview | wgpu renderer on a chosen GPU / API (Settings → Preview & GPU; Auto = discrete GPU, DX12 on Windows — clearly faster than OpenGL), VSync, pacing stats in Health (`LB_PERF=1` logs them) |
+| Compositor | On the GPU (the window's own GPU device): sources uploaded only when they change, alpha-weighted bilinear + mips (same rules as the CPU blitter), the preview draws the program texture directly, encoders get NV12 converted on the GPU and read back asynchronously. CPU compositor as the fallback (`LB_CPU_COMPOSITOR=1`) |
+| Preview | Drawn by Rune on a chosen GPU / API (Settings → Preview & GPU; Auto = discrete GPU, DX12 on Windows), VSync, pacing stats in Health (`LB_PERF=1` logs them) |
 | Languages | English, ไทย, 简体中文, 日本語, Bahasa Indonesia — follows the system language, or Settings → Appearance; switches live (menus included). Catalogs in `i18n/*.json` (English text → translation); `cargo test` checks every text in the code is in every catalog |
-| UI | Native window with a Win32 menu bar, Scenes / Layers sidebar, stage, Audio / Properties / Health tabs, settings modal, dark & light themes |
+| UI | Menu bar, Scenes / Layers sidebar, stage, Audio / Properties / Health tabs, settings dialog, dark & light (Rune's stock neutral theme) |
 
-Settings and scenes live in `%APPDATA%\LiveBroadcaster\` (`settings.json`, `scenes.json`, the
-browser cache in `browser\`); set `LB_CONFIG_DIR` to use another folder.
+Settings and scenes live in `%APPDATA%\LiveBroadcaster\` (`settings.json`, `scenes.json`,
+`window.json`, the browser cache in `browser\`); set `LB_CONFIG_DIR` to use another folder.
 
 ### Licences
 
@@ -48,33 +50,48 @@ section pointing at a checkout.
 ```
 src/
   engine.rs        compositor thread + audio mixer thread
-  gpu_compositor.rs  wgpu compositor, NV12 conversion + async read-back
+  gpu_compositor.rs  GPU compositor (rune-gpu), NV12 conversion + async read-back
   video.rs         RGBA images, MKFF frame → RGBA, CPU bilinear / mip blitter
   bin/lb-browser-helper.rs  CEF's helper processes
   audio.rs         taps, resampling, fader law
   sources/         one runtime per source kind
   output/          encoder thread (MKFF), recorder, RTMP client + AMF0
-  ui/              the studio window (Sphere UI)
-crates/sphere-ui/  Sphere UI for egui (see below)
+  gpu.rs           which GPU / API the window draws with
+  ui/              the studio window (see below)
 ```
 
 ## Translating
 
 Interface texts are written in English inside `tr!("…")` / `trf!("… {name} …", name = value)`.
 To add or change a text, edit the code, then add the same English key to each `i18n/<lang>.json`
-(`cargo test catalogs_cover_the_code` lists what's missing or unused). Keep `{placeholders}` and
-the menu `	` shortcuts; Win32 menu accelerators use `(&F)` style in Thai / Chinese / Japanese.
+(`cargo test catalogs_cover_the_code` lists what's missing or unused). Keep the
+`{placeholders}`.
 
-## `crates/sphere-ui`
+## The interface
 
-An egui port of SphereUIComponents (Futureboard, GPUI): the token system (palette loaded from
-Futureboard theme files — `themes/Default.json`, `themes/Light.json`, or any theme with the same
-schema via `Palette::from_theme_json`), radius / spacing / size / typography / state-layer ladders,
-the system font chain (Segoe UI → Leelawadee UI → CJK … on Windows), Lucide icons (vendored SVGs,
-ISC, rasterised with resvg) and components: `Button`, `IconButton`, `Panel`, `ListRow`, `Fader`,
-`meter`, `Toggle`, `segmented`, `tabs`, `chip`, `title_bar`, `status_bar`, `dialog_frame`,
-menus and popovers. To use another Lucide icon, copy its SVG into `crates/sphere-ui/icons/` and
-add it to `src/icon_set.rs`.
+`src/ui/` is one Rune app: `Studio` (in `mod.rs`) is its whole state, and every view is a function
+of it. Rune and rune-kit are pinned to a commit (`rev` in `Cargo.toml`, together with `rune-gpu`,
+which the compositor uses); it needs the Rust version in `rust-toolchain.toml`.
+
+| File | |
+|------|---|
+| `mod.rs` | state, window, toolbar, status bar |
+| `menus.rs` | the menu bar: drawn in the window, or the system's own (macOS) |
+| `sidebar.rs` | Scenes and Layers |
+| `stage.rs` | the preview, moving and resizing layers, the transition bar |
+| `screen.rs` | puts the program picture under the stage, on the window's GPU |
+| `mixer.rs` | Audio and Health tabs |
+| `inspector.rs` | Properties tab |
+| `settings.rs`, `dialogs.rs` | dialogs |
+| `fields.rs` | rows and fields the panels share, built from rune-kit components |
+| `icons.rs` | Lucide icons (ISC, `licenses/lucide.txt`) |
+
+There is no custom styling: colours, type and controls are `Kit::neutral`. Rune can draw the
+window without opening it, which is how to look at a change on a machine without a display:
+
+```sh
+live-broadcaster --snap out.png --size 1440x900 --scale 2
+```
 
 ## Tests
 
