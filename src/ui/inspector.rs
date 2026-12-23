@@ -472,6 +472,7 @@ impl Studio {
             .label(tr!("Playback"))
             .hide_label()
             .fill()
+            .control_size(rune_kit::ControlSize::Mini)
             .value_text(mmss(at))
             .disabled(dur <= 0.0)
             .on_change(move |s: &mut Studio, v, done| {

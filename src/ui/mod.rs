@@ -1,6 +1,7 @@
-//! The studio window, built with Rune and its stock components (rune-kit, neutral theme): the
-//! toolbar (program scene, Go Live / Record), a left sidebar (Scenes, Layers), the stage (preview
-//! and transition bar), a right sidebar (Audio / Properties / Health) and the status bar.
+//! The studio window, built with Rune and rune-kit's components, laid out after JetBrains Fleet:
+//! one top bar (menus, Go Live / Record, panel toggles) that is also the window's title bar, then
+//! islands on a dark grey frame: Scenes and Layers, the stage, and Audio / Properties / Health.
+//! The status bar lies on the frame below them.
 
 mod dialogs;
 mod fields;
@@ -12,6 +13,7 @@ mod screen;
 mod settings;
 mod sidebar;
 mod stage;
+mod theme;
 
 use std::collections::HashMap;
 use std::sync::atomic::Ordering;
@@ -20,8 +22,8 @@ use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
 use rune::{col, icon, row, text, App, AppHandle, AppSpec, CloseResponse, ColorScheme, Cx, El, KeyEvent, PointerPress, TextEdit, Tx, Waker};
-use rune_kit::shell::{PaneState, Reorder, SplitView, Toolbar};
-use rune_kit::{Badge, BadgeVariant, Button, ButtonVariant, ControlSize, Kit, MenubarState};
+use rune_kit::shell::{PaneState, Reorder, SplitView, WindowTitlebar};
+use rune_kit::{Badge, BadgeVariant, Button, ButtonVariant, ControlSize, IconButtonVariant, Kit, Menubar, MenubarState};
 
 use crate::engine::Engine;
 use crate::model::{Appearance, Id, SceneCollection, Settings};
@@ -76,6 +78,8 @@ pub struct Studio {
     menu_shown: Option<menus::MenuKey>,
     left: PaneState,
     right: PaneState,
+    /// How much of the left side the Scenes island takes.
+    pub(crate) scenes_share: f32,
     kits: [Kit; 2],
     saved_col: SceneCollection,
     changed_at: Option<Instant>,
@@ -103,12 +107,15 @@ pub fn run() {
     let scheme = color_scheme(studio.settings.appearance);
     let mut spec = AppSpec::new("LiveBroadcaster", (1440.0, 900.0), || unreachable!("made by App::new_with"), view);
     spec.min_size = Some((960.0, 600.0));
+    spec.fonts = &[theme::INTER];
+    spec.families = theme::FAMILIES;
     spec.setup = Some(|s: &mut Studio, waker: Waker| *s.engine.shared.repaint.lock() = Some(waker));
     spec.poll = Some(Studio::poll);
     spec.on_key = Some(Studio::on_key);
     let vsync = preview.vsync;
     let mut app = App::new_with(spec, move || studio)
         .app_id("live-broadcaster")
+        .titlebar(rune::Titlebar::new(theme::TOP_BAR))
         .compositor(screen)
         .gpu_adapter(move |adapters| crate::gpu::pick(&preview, adapters))
         .vsync(vsync)
@@ -172,9 +179,10 @@ impl Studio {
             meters: mixer::Meters::default(),
             menubar: MenubarState::default(),
             menu_shown: None,
-            left: PaneState::new(268.0).range(220.0, 420.0),
-            right: PaneState::new(340.0).range(300.0, 520.0),
-            kits: [Kit::neutral(false), Kit::neutral(true)],
+            left: PaneState::new(264.0).range(220.0, 420.0),
+            right: PaneState::new(344.0).range(312.0, 520.0),
+            scenes_share: 0.38,
+            kits: [theme::kit(false), theme::kit(true)],
             changed_at: None,
             sys,
             cpu: 0.0,
@@ -430,42 +438,34 @@ fn language(s: &Settings) -> crate::i18n::Lang {
 
 fn view(s: &Studio, cx: &mut Cx<Studio>) -> El {
     let mut u = Ui { k: s.kit(), layer: Vec::new() };
-    let menu = rune_kit::native_menu_bar("menubar", &menus::items(s), &s.menubar, |s: &mut Studio| &mut s.menubar, cx, u.k, &mut u.layer);
+    cx.caption_color(u.k.c.text_muted);
+    let menu = Menubar::native("menubar", &menus::items(s), &s.menubar, |s: &mut Studio| &mut s.menubar, cx).map(|m| m.gap(0.0).build(u.k, &mut u.layer));
+    let bar = s.top_bar(&u, menu, cx.chrome_insets());
     let stage = s.stage_view(&mut u);
     let left = s.left_sidebar(&mut u);
     let right = s.right_sidebar(&mut u);
     let split = SplitView::new(stage)
         .titlebar(false)
+        .frame_inset(theme::GAP)
         .sidebar(&s.left, |s: &mut Studio| &mut s.left, left)
+        .sidebar_padding(theme::GAP, theme::GAP)
         .inspector(&s.right, |s: &mut Studio| &mut s.right, right)
-        .toolbar(s.toolbar(&u))
         .grip_labels(tr!("Scenes"), tr!("Properties"))
         .reduced_motion(cx.is_reduced_motion())
         .build(u.k);
-    let mut body = col().w_full().h_full();
-    if let Some(m) = menu {
-        body = body.child(row().w_full().h(32.0).px(6.0).center_y().border_sides([0.0, 0.0, 1.0, 0.0], u.k.c.border_weak).child(m));
-    }
-    body = body.child(row().w_full().grow(1.0).min_h(0.0).child(split)).child(s.status(&u));
+    let body = col().w_full().h_full().children([bar, row().w_full().grow(1.0).min_h(0.0).child(split), s.status(&u)]);
     s.context_menus(&mut u);
     s.settings_view(&mut u);
     s.dialogs(&mut u);
-    rune_kit::root(body.fill(u.k.c.bg_base), u.layer)
+    rune_kit::root(body.fill(u.k.c.bg_deep), u.layer)
 }
 
 impl Studio {
-    /// What is on air, Settings, Go Live and Record.
-    fn toolbar(&self, u: &Ui) -> Toolbar {
+    /// The top bar: the menus, the app's name, Go Live and Record, Settings and the panel
+    /// toggles. It is the window's title bar too, where the system lets the app draw one.
+    fn top_bar(&self, u: &Ui, menu: Option<El>, insets: rune::ChromeInsets) -> El {
         let k = u.k;
         let state = self.stream_state();
-        let (label, variant) = match &state {
-            Some(StreamState::Live) => (tr!("ON AIR"), BadgeVariant::Danger),
-            Some(StreamState::Connecting) | Some(StreamState::Reconnecting { .. }) => (tr!("CONNECTING"), BadgeVariant::Warning),
-            _ => (tr!("PROGRAM"), BadgeVariant::Neutral),
-        };
-        let name = self.col.scene(self.col.current_scene).map(|s| s.name.clone()).unwrap_or_default();
-        let program = row().gap(8.0).center_y().children([Badge::new(label).variant(variant).build(k), text(name).font(k.ty.ui_medium).color(k.c.text_base).truncate()]);
-
         let live_for = self.engine.outputs.state.stream.lock().as_ref().and_then(|s| *s.live_since.lock()).map(|t| t.elapsed());
         let live = match &state {
             Some(StreamState::Live) => fields::button(&trf!("End  {time}", time = hms(live_for.unwrap_or_default())), &icons::CIRCLE_STOP, ButtonVariant::Danger),
@@ -478,19 +478,43 @@ impl Studio {
             Some(d) => fields::button(&trf!("Stop  {time}", time = hms(d)), &icons::SQUARE, ButtonVariant::Danger),
             None => fields::button(tr!("Record"), &icons::CIRCLE_DOT, ButtonVariant::Neutral),
         };
-        let actions = row().gap(8.0).center_y().children([
-            fields::tool(&icons::SETTINGS, tr!("Settings")).on_press(|s: &mut Studio| s.open_settings()).build(k).key("open-settings"),
-            live.control_size(ControlSize::Regular).on_press(|s: &mut Studio| s.toggle_stream()).build(k).key("go-live"),
-            record.control_size(ControlSize::Regular).on_press(|s: &mut Studio| s.toggle_recording()).build(k).key("record"),
+        let panel = |i, label: &str, open: bool| fields::tool(i, label).variant(if open { IconButtonVariant::Ghost } else { IconButtonVariant::GhostMuted });
+        WindowTitlebar::from_insets(insets)
+            .height(theme::TOP_BAR)
+            .leading_padding(theme::GAP + 2.0)
+            .trailing_padding(theme::GAP + 2.0)
+            .gap(6.0)
+            .leading(panel(&icons::PANEL_LEFT, tr!("Scenes and layers panel"), self.left.is_open()).on_press(|s: &mut Studio| s.left.toggle()).build(k).key("toggle-left"))
+            .leading(row().children(menu))
+            .center(text("LiveBroadcaster").font(k.ty.ui).color(k.c.text_faint).truncate())
+            .trailing(live.control_size(ControlSize::Regular).on_press(|s: &mut Studio| s.toggle_stream()).build(k).key("go-live"))
+            .trailing(record.control_size(ControlSize::Regular).on_press(|s: &mut Studio| s.toggle_recording()).build(k).key("record"))
+            .trailing(fields::tool(&icons::SETTINGS, tr!("Settings")).on_press(|s: &mut Studio| s.open_settings()).build(k).key("open-settings"))
+            .trailing(panel(&icons::PANEL_RIGHT, tr!("Audio and properties panel"), self.right.is_open()).on_press(|s: &mut Studio| s.right.toggle()).build(k).key("toggle-right"))
+            .build(k)
+    }
+
+    /// What is on air, at the top of the stage.
+    pub(crate) fn program(&self, u: &Ui) -> El {
+        let k = u.k;
+        let (label, variant) = match self.stream_state() {
+            Some(StreamState::Live) => (tr!("ON AIR"), BadgeVariant::Danger),
+            Some(StreamState::Connecting) | Some(StreamState::Reconnecting { .. }) => (tr!("CONNECTING"), BadgeVariant::Warning),
+            _ => (tr!("PROGRAM"), BadgeVariant::Neutral),
+        };
+        let name = self.col.scene(self.col.current_scene).map(|s| s.name.clone()).unwrap_or_default();
+        let tab = row().h(26.0).px(10.0).gap(6.0).center_y().min_w(0.0).radius(k.radius.md).fill(k.c.layer_02).children([
+            icon(&icons::MONITOR_PLAY, 14.0).color(k.c.icon_muted),
+            text(name).font(k.ty.ui_medium).color(k.c.text_base).truncate(),
         ]);
-        Toolbar::new().leading(program).trailing(actions)
+        row().min_w(0.0).gap(8.0).center_y().children([tab, Badge::new(label).variant(variant).build(k)])
     }
 
     fn status(&self, u: &Ui) -> El {
         let c = &u.k.c;
         let item = |i: &'static rune::Icon, t: String, tint: Option<rune::Color>| {
             let ink = tint.unwrap_or(c.text_muted);
-            row().gap(5.0).center_y().children([icon(i, 12.0).color(ink), text(t).font(u.k.ty.text_xsmall).color(ink).truncate()])
+            row().gap(5.0).center_y().children([icon(i, 12.0).color(ink), text(t).font(theme::digits(u.k.ty.small)).color(ink).truncate()])
         };
         let message = match self.notices.last() {
             Some(n) if n.error => item(&icons::TRIANGLE_ALERT, n.text.clone(), Some(c.danger.fg)),
@@ -514,7 +538,7 @@ impl Studio {
             let kbps = format!("{:.0}", self.bitrate.2);
             items.push(item(&icons::UPLOAD, trf!("{kbps} kb/s · dropped {dropped}", kbps, dropped), Some(if dropped > 0 { c.warning.fg } else { c.success.fg })));
         }
-        row().w_full().h(26.0).px(12.0).gap(16.0).center_y().border_sides([1.0, 0.0, 0.0, 0.0], c.border_weak).children([
+        row().w_full().h(24.0).pb(2.0).px(14.0).gap(16.0).center_y().children([
             row().key("message").grow(1.0).min_w(0.0).live_region(rune::LiveRegion::Polite).child(message),
             row().key("numbers").gap(16.0).center_y().children(items),
         ])

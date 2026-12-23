@@ -9,7 +9,7 @@ use rune::{col, icon, row, text, Color, El, Live, ScrollSpec, Tx};
 use rune_kit::{Badge, BadgeVariant, Card, DescriptionList, IconButtonVariant, MenuItem, Placement, Slider};
 
 use super::fields::{empty, hint, menu, meter_bar, segmented, tool, Ui};
-use super::{hms, icons, RightTab, Studio};
+use super::{hms, icons, theme, RightTab, Studio};
 use crate::audio::{fader_to_gain, gain_to_db, gain_to_fader};
 use crate::model::{AppAudioMode, Id, MonitorMode, SourceConfig, SourceKind};
 use crate::output::rtmp::StreamState;
@@ -126,6 +126,7 @@ impl Studio {
             self.right_tab,
             |s, t| s.right_tab = t,
         )
+        .look(theme::tabs(u.k))
         .as_tabs()
         .build(u.k);
         let body = match self.right_tab {
@@ -133,7 +134,8 @@ impl Studio {
             RightTab::Properties => scrolled("properties", self.properties_tab(u)),
             RightTab::Health => scrolled("health", self.health_tab(u)),
         };
-        col().w_full().h_full().min_h(0.0).children([row().w_full().px(10.0).py(8.0).child(tabs), body])
+        let island = theme::island(u.k, col().w_full().h_full().min_h(0.0)).children([row().w_full().h(theme::HEADER).px(4.0).center_y().child(tabs), body]);
+        col().w_full().h_full().min_h(0.0).pl(theme::GAP).pr(theme::GAP).pb(theme::GAP).child(island)
     }
 
     // -- Audio --------------------------------------------------------------------------------
@@ -152,7 +154,7 @@ impl Studio {
         let master = self.master(u);
         col().key("audio").w_full().grow(1.0).min_h(0.0).children([
             col().w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec::default()).child(list),
-            row().w_full().px(10.0).py(10.0).child(master),
+            row().w_full().px(10.0).py(8.0).border_sides([1.0, 0.0, 0.0, 0.0], u.k.c.border_weak).child(master),
         ])
     }
 
@@ -340,12 +342,13 @@ fn fader(u: &Ui, key: &str, name: &str, gain: f32, set: impl Fn(&mut Studio, f32
         .label(name)
         .hide_label()
         .fill()
+        .control_size(rune_kit::ControlSize::Mini)
         .value_text(db_text(gain))
         .on_change(move |s: &mut Studio, pos, _| set(s, fader_to_gain(pos)))
         .build(u.k);
     row().w_full().gap(8.0).center_y().children([
         row().grow(1.0).min_w(0.0).child(slider).on_double_press(move |s: &mut Studio, _: &mut Tx| unity(s, 1.0)),
-        row().w(58.0).justify_end().child(text(db_text(gain)).font(u.k.ty.text_xsmall).color(u.k.c.text_muted)),
+        row().w(58.0).justify_end().child(text(db_text(gain)).font(theme::digits(u.k.ty.small)).color(u.k.c.text_muted)),
     ])
 }
 

@@ -27,7 +27,7 @@ build tools**. `cargo build --no-default-features` leaves the browser source out
 | Compositor | On the GPU (the window's own GPU device): sources uploaded only when they change, alpha-weighted bilinear + mips (same rules as the CPU blitter), the preview draws the program texture directly, encoders get NV12 converted on the GPU and read back asynchronously. CPU compositor as the fallback (`LB_CPU_COMPOSITOR=1`) |
 | Preview | Drawn by Rune on a chosen GPU / API (Settings → Preview & GPU; Auto = discrete GPU, DX12 on Windows), VSync, pacing stats in Health (`LB_PERF=1` logs them) |
 | Languages | English, ไทย, 简体中文, 日本語, Bahasa Indonesia — follows the system language, or Settings → Appearance; switches live (menus included). Catalogs in `i18n/*.json` (English text → translation); `cargo test` checks every text in the code is in every catalog |
-| UI | Menu bar, Scenes / Layers sidebar, stage, Audio / Properties / Health tabs, settings dialog, dark & light (Rune's stock neutral theme) |
+| UI | Laid out after JetBrains Fleet: one top bar with the menus, Scenes / Layers, stage and Audio / Properties / Health as islands, settings dialog, dark gray & light |
 
 Settings and scenes live in `%APPDATA%\LiveBroadcaster\` (`settings.json`, `scenes.json`,
 `window.json`, the browser cache in `browser\`); set `LB_CONFIG_DIR` to use another folder.
@@ -75,7 +75,8 @@ which the compositor uses); it needs the Rust version in `rust-toolchain.toml`.
 
 | File | |
 |------|---|
-| `mod.rs` | state, window, toolbar, status bar |
+| `mod.rs` | state, window, top bar, status bar |
+| `theme.rs` | colours, text sizes and control sizes (dark gray, light), and the Inter font |
 | `menus.rs` | the menu bar: drawn in the window, or the system's own (macOS) |
 | `sidebar.rs` | Scenes and Layers |
 | `stage.rs` | the preview, moving and resizing layers, the transition bar |
@@ -86,7 +87,9 @@ which the compositor uses); it needs the Rust version in `rust-toolchain.toml`.
 | `fields.rs` | rows and fields the panels share, built from rune-kit components |
 | `icons.rs` | Lucide icons (ISC, `licenses/lucide.txt`) |
 
-There is no custom styling: colours, type and controls are `Kit::neutral`. Rune can draw the
+The components are rune-kit's own; `theme.rs` gives them their colours and sizes, starting from
+`Kit::neutral`. The text is Inter 4 as a variable font (`res/fonts/InterVariable.ttf`, SIL OFL,
+`licenses/inter.txt`): its optical size follows the size of the text. Rune can draw the
 window without opening it, which is how to look at a change on a machine without a display:
 
 ```sh

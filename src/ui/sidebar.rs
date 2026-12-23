@@ -3,10 +3,11 @@
 
 use rune::{col, icon, row, El, PointerPress, ScrollSpec, TextEdit, Tx};
 use rune_kit::shell::{SidebarRow, SidebarSection};
-use rune_kit::{ButtonVariant, IconButtonVariant, Menu, MenuItem, Placement};
+use rune_kit::{ButtonVariant, IconButtonVariant, Menu, MenuItem, Placement, SplitPane};
 
 use super::fields::{self, empty, menu, tool, Ui};
 use super::stage::ItemAction;
+use super::theme::{island, GAP};
 use super::{icons, Context, Studio};
 use crate::model::{Id, SceneItem, SourceKind};
 
@@ -14,7 +15,17 @@ impl Studio {
     pub(super) fn left_sidebar(&self, u: &mut Ui) -> El {
         let scenes = self.scenes_panel(u);
         let layers = self.layers_panel(u);
-        col().w_full().h_full().min_h(0.0).children([scenes, layers])
+        // Two islands, with the frame between them as the handle.
+        let split = SplitPane::vertical(self.scenes_share, scenes, layers)
+            .key("left-split")
+            .min_sizes(120.0, 160.0)
+            .divider_width(GAP)
+            .divider_color(rune::Color::TRANSPARENT)
+            .label(tr!("Layers"))
+            .on_change(|s: &mut Studio, r| s.scenes_share = r)
+            .on_double_press(|s: &mut Studio| s.scenes_share = 0.38)
+            .build(u.k);
+        col().w_full().h_full().min_h(0.0).pb(GAP).child(split)
     }
 
     fn scenes_panel(&self, u: &Ui) -> El {
@@ -51,7 +62,7 @@ impl Studio {
             })
         });
         let section = SidebarSection::new(tr!("Scenes")).count(count).action(actions).rows(rows).build(k);
-        col().key("scenes").w_full().h_frac(0.38).min_h(150.0).px(6.0).child(col().w_full().h_full().min_h(0.0).scroll(ScrollSpec::default()).child(section))
+        island(k, col().key("scenes").w_full().h_full().min_h(0.0).px(6.0).py(4.0)).child(col().w_full().h_full().min_h(0.0).scroll(ScrollSpec::default()).child(section))
     }
 
     /// Fill `menu` with what can be done to a scene.
@@ -161,7 +172,7 @@ impl Studio {
             let add = self.add_layer_menu(menu(self, "add-layer-empty").trigger(button).placement(Placement::Bottom), items).build(k, &mut u.layer);
             body = body.child(empty(u, &icons::LAYERS, tr!("No layers yet"), tr!("Add a display, camera, media file, text …"))).child(row().w_full().justify_center().child(add));
         }
-        col().key("layers").w_full().grow(1.0).min_h(0.0).px(6.0).py(6.0).border_sides([1.0, 0.0, 0.0, 0.0], k.c.border_weak).child(col().w_full().h_full().min_h(0.0).scroll(ScrollSpec::default()).child(body))
+        island(k, col().key("layers").w_full().h_full().min_h(0.0).px(6.0).py(4.0)).child(col().w_full().h_full().min_h(0.0).scroll(ScrollSpec::default()).child(body))
     }
 
     /// Every kind of source, and the sources other scenes have that this one doesn't.

@@ -6,6 +6,7 @@ use rune::{col, el, icon, row, text, Cursor, Drag, El, Key, KeyEvent, Phase, Poi
 use rune_kit::{Badge, BadgeVariant, Menu, MenuItem};
 
 use super::fields::{number, segmented, tool, Ui};
+use super::theme::HEADER;
 use super::{icons, screen, Context, Studio};
 use crate::model::{Id, SceneItem, TransitionKind};
 
@@ -415,7 +416,19 @@ impl Studio {
     // -- view -----------------------------------------------------------------------------------
 
     pub(super) fn stage_view(&self, u: &mut Ui) -> El {
-        col().w_full().h_full().min_w(0.0).child(self.preview(u)).child(self.transition_bar(u))
+        col().w_full().h_full().min_w(0.0).children([self.stage_header(u), self.preview(u), self.transition_bar(u)])
+    }
+
+    /// The scene on the stage, and what can be done to the selected layer.
+    fn stage_header(&self, u: &Ui) -> El {
+        let k = u.k;
+        let mut right = row().gap(4.0).center_y();
+        if let Some(id) = self.selected_item {
+            right = right
+                .child(tool(&icons::MOVE, tr!("Center selected layer")).on_press(move |s: &mut Studio| s.item_action(id, ItemAction::Center)).build(k).key("center-layer"))
+                .child(tool(&icons::MAXIMIZE, tr!("Fit selected layer to canvas")).on_press(move |s: &mut Studio| s.item_action(id, ItemAction::Fit)).build(k).key("fit-layer"));
+        }
+        row().w_full().h(HEADER).px(6.0).gap(8.0).center_y().children([self.program(u), el().grow(1.0), right])
     }
 
     fn preview(&self, u: &Ui) -> El {
@@ -431,7 +444,7 @@ impl Studio {
             .grow(1.0)
             .min_h(0.0)
             .clip_rounded(0.0)
-            .fill(c.layer_01)
+            .fill(c.bg_deep)
             .label(tr!("Preview"))
             .focusable(true)
             .cursor(cursor)
@@ -505,20 +518,14 @@ impl Studio {
             .key("transition-ms");
         let kind = segmented(u, "transition", &[(T::Cut, tr!("Cut")), (T::Fade, tr!("Fade"))], self.col.transition, |s, t| s.col.transition = t).icon(0, &icons::SCISSORS).icon(1, &icons::BLEND);
         let v = &self.settings.video;
-        let mut right = row().gap(6.0).center_y();
-        if let Some(id) = self.selected_item {
-            right = right
-                .child(tool(&icons::MOVE, tr!("Center selected layer")).on_press(move |s: &mut Studio| s.item_action(id, ItemAction::Center)).build(k).key("center-layer"))
-                .child(tool(&icons::MAXIMIZE, tr!("Fit selected layer to canvas")).on_press(move |s: &mut Studio| s.item_action(id, ItemAction::Fit)).build(k).key("fit-layer"));
-        }
-        right = right.child(Badge::new(format!("{}×{} · {} fps", v.width, v.height, v.fps)).variant(BadgeVariant::Neutral).icon(&icons::MONITOR).build(k));
-        row().w_full().h(44.0).px(12.0).gap(10.0).center_y().border_sides([1.0, 0.0, 0.0, 0.0], k.c.border_weak).children([
+        let size = Badge::new(format!("{}×{} · {} fps", v.width, v.height, v.fps)).variant(BadgeVariant::Neutral).icon(&icons::MONITOR).build(k);
+        row().w_full().h(HEADER).pl(12.0).pr(8.0).gap(10.0).center_y().children([
             icon(&icons::BLEND, 14.0).color(k.c.text_muted),
             text(tr!("Transition")).font(k.ty.text_xsmall).color(k.c.text_muted),
             kind.build(k),
             ms,
             el().grow(1.0),
-            right,
+            size,
         ])
     }
 

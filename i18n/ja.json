@@ -309,7 +309,9 @@
   "Interface: Rune, with its stock components (rune-kit)": "インターフェース: Rune と標準コンポーネント (rune-kit)",
   "None (drawing on the CPU)": "なし (CPU で描画)",
   "Renderer (Rune)": "レンダラー (Rune)",
-  "Rune's stock theme (rune-kit neutral), dark or light.": "Rune の標準テーマ (rune-kit neutral)、ダークまたはライト。",
+  "Dark gray or light, in the style of JetBrains Fleet.": "ダークグレーまたはライト（JetBrains Fleet 風）。",
+  "Scenes and layers panel": "シーンとレイヤーのパネル",
+  "Audio and properties panel": "音声とプロパティのパネル",
   "Scene collection": "シーンコレクション",
   "Start Recording": "録画を開始",
   "Stop Recording": "録画を停止"

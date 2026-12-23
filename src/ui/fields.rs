@@ -8,7 +8,7 @@ use std::rc::Rc;
 
 use rune::{col, el, icon, row, text, El, FileDialogOptions, Icon, Live, TextEdit, Tx};
 use rune_kit::{
-    ButtonVariant, ColorPicker, ControlSize, Hsv, IconButton, IconButtonVariant, Kit, Menu, MenuState, NumberField, NumberFieldState, Popover, SegmentedControl, Select, SelectAppearance, SelectOption, SelectState, Slider,
+    ButtonSkin, ButtonVariant, ColorPicker, ControlSize, Hsv, IconButton, IconButtonVariant, Kit, Menu, MenuState, NumberField, NumberFieldState, Popover, SegmentedControl, Select, SelectAppearance, SelectOption, SelectState, Slider,
     Switch, TextArea, TextInput,
 };
 
@@ -176,7 +176,7 @@ pub fn switch(u: &Ui, key: &str, name: &str, on: bool, label: Option<&str>, set:
 /// A slider and its value.
 pub fn slider(u: &Ui, key: &str, name: &str, value: f32, range: std::ops::RangeInclusive<f32>, step: f32, shown: String, set: impl Fn(&mut Studio, f32) + 'static) -> El {
     row().w_full().gap(8.0).center_y().children([
-        row().grow(1.0).min_w(60.0).child(Slider::new(key, value).range(range).step(step).label(name).hide_label().fill().on_change(move |s: &mut Studio, v, _| set(s, v)).build(u.k)),
+        row().grow(1.0).min_w(60.0).child(Slider::new(key, value).range(range).step(step).label(name).hide_label().fill().control_size(ControlSize::Mini).on_change(move |s: &mut Studio, v, _| set(s, v)).build(u.k)),
         row().w(52.0).justify_end().child(text(shown).font(u.k.ty.text_xsmall).color(u.k.c.text_muted)),
     ])
 }
@@ -289,7 +289,8 @@ pub fn pair(u: &Ui, a: El, b: El) -> El {
 }
 
 pub fn button(label: &str, i: &'static Icon, variant: ButtonVariant) -> rune_kit::Button {
-    rune_kit::Button::new(label).variant(variant).control_size(ControlSize::Small).leading_with(move |c| icon(i, 14.0).color(c))
+    // Flat: no sheen on the filled ones.
+    rune_kit::Button::new(label).skin_with(|s| ButtonSkin { sheen: None, ..s }).variant(variant).control_size(ControlSize::Small).leading_with(move |c| icon(i, 14.0).color(c))
 }
 
 /// One bar of a level meter: the level, and a tick where the last peak was. The values are live,

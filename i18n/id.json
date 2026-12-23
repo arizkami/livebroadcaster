@@ -309,7 +309,9 @@
   "Interface: Rune, with its stock components (rune-kit)": "Antarmuka: Rune dengan komponen bawaannya (rune-kit)",
   "None (drawing on the CPU)": "Tidak ada (menggambar dengan CPU)",
   "Renderer (Rune)": "Perender (Rune)",
-  "Rune's stock theme (rune-kit neutral), dark or light.": "Tema bawaan Rune (rune-kit neutral), gelap atau terang.",
+  "Dark gray or light, in the style of JetBrains Fleet.": "Abu-abu gelap atau terang, bergaya JetBrains Fleet.",
+  "Scenes and layers panel": "Panel adegan dan layer",
+  "Audio and properties panel": "Panel audio dan properti",
   "Scene collection": "Koleksi adegan",
   "Start Recording": "Mulai Rekaman",
   "Stop Recording": "Hentikan Rekaman"

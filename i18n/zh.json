@@ -309,7 +309,9 @@
   "Interface: Rune, with its stock components (rune-kit)": "界面：Rune 及其自带组件（rune-kit）",
   "None (drawing on the CPU)": "无（使用 CPU 绘制）",
   "Renderer (Rune)": "渲染器（Rune）",
-  "Rune's stock theme (rune-kit neutral), dark or light.": "Rune 自带主题（rune-kit neutral），深色或浅色。",
+  "Dark gray or light, in the style of JetBrains Fleet.": "深灰色或浅色，JetBrains Fleet 风格。",
+  "Scenes and layers panel": "场景与图层面板",
+  "Audio and properties panel": "音频与属性面板",
   "Scene collection": "场景集合",
   "Start Recording": "开始录制",
   "Stop Recording": "停止录制"

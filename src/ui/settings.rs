@@ -138,7 +138,7 @@ impl Studio {
         let footer = row().gap(8.0).children([
             Button::new(tr!("Cancel")).variant(ButtonVariant::Ghost).on_press(|s: &mut Studio| s.settings_dialog = None).build(k).key("settings-cancel"),
             Button::new(tr!("Apply")).on_press(|s: &mut Studio, tx: &mut Tx| s.apply_draft(tx)).build(k).key("settings-apply"),
-            Button::new(tr!("Save"))
+            Button::new(tr!("Save")).skin_with(|s| rune_kit::ButtonSkin { sheen: None, ..s })
                 .variant(ButtonVariant::Contrast)
                 .on_press(|s: &mut Studio, tx: &mut Tx| {
                     s.apply_draft(tx);
@@ -370,7 +370,7 @@ impl Studio {
             hint(u, tr!("English, Thai, Simplified Chinese, Japanese and Indonesian. Applies when you save.")),
             section(u, tr!("Theme")),
             prop(u, tr!("Theme"), theme.build(u.k)),
-            hint(u, tr!("Rune's stock theme (rune-kit neutral), dark or light.")),
+            hint(u, tr!("Dark gray or light, in the style of JetBrains Fleet.")),
         ]
     }
 }

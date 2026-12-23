@@ -309,7 +309,9 @@
   "Interface: Rune, with its stock components (rune-kit)": "หน้าตาโปรแกรม: Rune กับคอมโพเนนต์มาตรฐานของมัน (rune-kit)",
   "None (drawing on the CPU)": "ไม่มี (วาดด้วย CPU)",
   "Renderer (Rune)": "ตัวเรนเดอร์ (Rune)",
-  "Rune's stock theme (rune-kit neutral), dark or light.": "ธีมมาตรฐานของ Rune (rune-kit neutral) แบบมืดหรือสว่าง",
+  "Dark gray or light, in the style of JetBrains Fleet.": "ธีมเทาเข้มหรือสว่าง ในสไตล์ JetBrains Fleet",
+  "Scenes and layers panel": "แผงฉากและเลเยอร์",
+  "Audio and properties panel": "แผงเสียงและคุณสมบัติ",
   "Scene collection": "ชุดฉาก",
   "Start Recording": "เริ่มอัด",
   "Stop Recording": "หยุดอัด"
